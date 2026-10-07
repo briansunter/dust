@@ -1,0 +1,48 @@
+[package]
+name = "dust-pixel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "A native pixel art studio with a transactional agent API"
+license = "MIT"
+default-run = "dust"
+
+[lib]
+name = "dust"
+
+[[bin]]
+name = "dust"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:rfd"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+eframe = { version = "0.33", optional = true, default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit"] }
+rfd = { version = "0.15", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+schemars = { version = "0.8", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tempfile = "3"
+fs2 = "0.4"
+
+# Narrow macOS close-crash backport: vendored winit 0.30.13 + Drop ordering
+# (makeFirstResponder(nil)/orderOut/flush before close) adapted from upstream
+# rust-windowing/winit#4728 commit 340c46f96a0931a9de3c5033cb2237fa3937b3d3.
+# REVERT-WHEN: a released winit ships the upstream Touch Bar NSRangeException
+# changelog entry; then remove vendor/winit-0.30.13 + this section.
+# Upstream PR head is reorganized 0.31 (winit-appkit/); do NOT float deps there.
+[patch.crates-io]
+winit = { path = "vendor/winit-0.30.13" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+strip = true

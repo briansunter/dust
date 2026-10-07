@@ -1,0 +1,10 @@
+/target/
+/output/
+/dist/
+*.dust.lock
+.DS_Store
+/.delegation/
+/evidence/
+/.github/workflows/
+__pycache__/
+*.pyc
