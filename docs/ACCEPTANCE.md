@@ -1,4 +1,17 @@
-# Dust — acceptance (current build)
+# Dust validation
+
+## November 27, 2026
+
+| Target | Result |
+| --- | --- |
+| macOS arm64 | The packaged release passed 79 protocol checks, 27 export checks and 55 whole-asset checks. The executable SHA-256 was `c628fcf6abf07d7f30d2c0fd32b0b58dcb27d92f7692f14053265f33f97ab307`. Bundle signature and property-list validation passed. |
+| macOS studio | Opened the animated lantern, cut and pasted via keyboard, duplicated and saved a frame, toggled playback and onion skin, painted a stroke, and imported a GPL file through the native picker. The live MCP session returned the painted RGBA pixels. A separate process reopened the saved five-frame project and verified its palette and painted pixel. Cancelled an unsaved close, undid to the saved version, and closed with exit code 0. |
+| Linux arm64 | Ran both Rust test configurations on Debian. Opened the X11 studio with Xvfb and software OpenGL. An MCP fill reached the displayed canvas with the exact expected RGB value. |
+| Windows x86-64 | Cross-linked the GUI executable with MinGW. Native runtime validation remains open. |
+
+Both macOS and Linux passed 111 GUI-enabled tests and 85 headless tests, including independent-process sheet recovery. The feature configurations share engine, I/O, and protocol tests. Formatting, both macOS Clippy configurations with warnings denied, and four packaging refusal tests passed.
+
+## Historical build acceptance
 
 Build: `evidence/final-gpl/Dust.app` (`2ad37dc9…e53e123a`),
 manifest `.delegation/final-source-manifest-4.json`. No completion declared.

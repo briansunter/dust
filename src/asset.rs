@@ -1564,7 +1564,6 @@ pub fn validate_preview(opts: &PreviewOpts) -> Result<()> {
 
 pub fn preview_frames(doc: &Document, opts: &PreviewOpts) -> Result<Vec<usize>> {
     if let Some(t) = &opts.tag {
-        let (_, _) = find_tag(doc, t)?;
         let (from, to) = find_tag(doc, t)?;
         return Ok((from..=to).collect());
     }

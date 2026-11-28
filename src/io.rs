@@ -5,7 +5,7 @@ use image::{ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{Cursor, Write},
+    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -18,10 +18,8 @@ struct Project {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct FileStamp(pub Vec<u8>);
-/// Compact on-disk form (format 2): cels are base64 RGBA instead of nested
-/// JSON arrays. A valid all-white 4096x4096 cel needs ~288 MiB nested but
-/// only ~22 MiB base64, so every valid document (at most MAX_PIXELS cel
-/// pixels, i.e. ~90 MiB worst case) fits the 256 MiB load cap below.
+/// Compact on-disk form (format 2): cels are base64 RGBA. The cel data in a maximum-size
+/// document takes about 86 MiB when encoded.
 /// The loader still reads legacy format-1 nested projects.
 #[derive(Serialize, Deserialize)]
 struct CompactDoc {
@@ -68,17 +66,18 @@ fn compact_doc(doc: &Document) -> CompactDoc {
         tags: doc.tags.clone(),
     }
 }
-fn expand_doc(value: &serde_json::Value) -> Result<Document> {
+fn expand_doc(value: serde_json::Value) -> Result<Document> {
     let format = value.get("format").and_then(|v| v.as_u64()).unwrap_or(0);
     if format == 1 {
-        return serde_json::from_value::<Document>(value.clone())
-            .context("invalid v1 Dust project");
+        return serde_json::from_value::<Document>(value).context("invalid v1 Dust project");
     }
     ensure!(format == 2, "unsupported document version");
-    let c: CompactDoc = serde_json::from_value(value.clone()).context("invalid v2 Dust project")?;
+    let c: CompactDoc = serde_json::from_value(value).context("invalid v2 Dust project")?;
+    crate::engine::dimensions(c.width, c.height, c.layers.len(), c.frames.len())?;
     let expect = c.width as usize * c.height as usize * 4;
     let mut frames = Vec::with_capacity(c.frames.len());
     for f in &c.frames {
+        ensure!(f.cels.len() == c.layers.len(), "cel/layer mismatch");
         let mut cels = Vec::with_capacity(f.cels.len());
         for b64 in &f.cels {
             ensure!(b64.len() <= MAX_CEL_B64, "cel exceeds size bound");
@@ -86,11 +85,7 @@ fn expand_doc(value: &serde_json::Value) -> Result<Document> {
                 .decode(b64)
                 .context("invalid cel encoding")?;
             ensure!(raw.len() == expect, "cel size mismatch");
-            cels.push(Arc::new(
-                raw.chunks_exact(4)
-                    .map(|c| [c[0], c[1], c[2], c[3]])
-                    .collect::<Vec<Color>>(),
-            ));
+            cels.push(Arc::new(raw.as_chunks::<4>().0.to_vec()));
         }
         frames.push(Frame {
             duration_ms: f.duration_ms,
@@ -118,7 +113,7 @@ pub fn load(path: &Path) -> Result<(Document, FileStamp)> {
     let bytes = fs::read(path)?;
     let p: Project = serde_json::from_slice(&bytes).context("invalid Dust project")?;
     ensure!(p.kind == "dust-pixel", "not a Dust project");
-    let doc = expand_doc(&p.document)?;
+    let doc = expand_doc(p.document)?;
     doc.validate()?;
     Ok((doc, FileStamp(bytes)))
 }
@@ -350,40 +345,10 @@ pub fn export_sheet_inner(
     padding: u32,
     fail: FailPoint,
 ) -> Result<(serde_json::Value, SheetOutcome)> {
-    let json_path = path.with_extension("json");
-    ensure!(
-        !is_json_sheet_target(path),
-        "sheet PNG path must not use a .json extension: PNG and JSON targets would alias"
-    );
-    ensure!(
-        !sheet_targets_alias(path, &json_path),
-        "sheet PNG path must not alias its JSON metadata: PNG and JSON targets would alias"
-    );
-    ensure!(
-        columns > 0 && columns <= 1024 && padding <= 64,
-        "invalid columns or padding"
-    );
-    let columns = columns.min(doc.frames.len());
-    let rows = doc.frames.len().div_ceil(columns);
-    let (w, h) = sheet_grid_dims(doc.width, doc.height, columns, rows, padding);
-    ensure!(w as u64 * h as u64 <= MAX_PIXELS as u64, "sheet too large");
-    let mut sheet = RgbaImage::new(w, h);
-    let mut frames = vec![];
-    for (i, f) in doc.frames.iter().enumerate() {
-        let (x, y) = sheet_cell_pos(i, columns, doc.width, doc.height, padding);
-        image::imageops::overlay(&mut sheet, &rgba(doc, i)?, x as i64, y as i64);
-        frames.push(serde_json::json!({"filename":format!("{}-{}",doc.name,i),"frame":{"x":x,"y":y,"w":doc.width,"h":doc.height},"rotated":false,"trimmed":false,"spriteSourceSize":{"x":0,"y":0,"w":doc.width,"h":doc.height},"sourceSize":{"w":doc.width,"h":doc.height},"duration":f.duration_ms}));
-    }
-    let meta = serde_json::json!({"frames":frames,"meta":{"app":"Dust","version":"1","image":path.file_name().unwrap_or_default().to_string_lossy(),"format":"RGBA8888","size":{"w":w,"h":h},"scale":"1","frameTags":doc.tags.iter().map(|t|serde_json::json!({"name":t.name,"from":t.from,"to":t.to,"direction":"forward"})).collect::<Vec<_>>()}});
-    let mut out = Cursor::new(vec![]);
-    sheet.write_to(&mut out, image::ImageFormat::Png)?;
-    let recovered = commit_pair(
-        path,
-        &json_path,
-        &out.into_inner(),
-        &serde_json::to_vec_pretty(&meta)?,
-        fail,
-    )?;
+    let order: Vec<_> = (0..doc.frames.len()).collect();
+    let sheet = render_sheet(doc, path, &order, columns, padding, None, 1)?;
+    let recovered = sheet.write(path, true, fail)?;
+    let meta = sheet.metadata;
     Ok((
         meta,
         if recovered {
@@ -411,9 +376,8 @@ struct PairJournal {
 }
 /// Commit two files (sheet PNG + JSON metadata) as a cooperating pair.
 ///
-/// Contract: both new payloads are fully prepared in memory first; staged
-/// temp files plus a journal (old pair bytes + new pair bytes) are fsynced;
-/// then the two atomic renames run under an exclusive pair lock. If the
+/// Both payloads are prepared before either target changes. Under the pair
+/// lock, persist a journal containing both versions, then atomically install each file. If the
 /// second rename fails, the old PNG is rewritten from the journal so a new
 /// PNG is never left beside old metadata. If the process crashes between
 /// the two renames, the journal remains and the *next* `commit_pair` for
@@ -431,16 +395,9 @@ fn commit_pair(
     json: &Path,
     new_png: &[u8],
     new_json: &[u8],
+    overwrite: bool,
     fail: FailPoint,
 ) -> Result<bool> {
-    let parent = png
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    ensure!(
-        json.parent().unwrap_or(Path::new(".")) == parent,
-        "pair files must share a directory"
-    );
     let lock_path = png.with_extension("sheet.lock");
     let journal_path = png.with_extension("sheet.journal");
     refuse_symlink(&lock_path, "lock")?;
@@ -454,23 +411,27 @@ fn commit_pair(
     fs2::FileExt::try_lock_exclusive(&lock)
         .context("sheet pair is being written by another process")?;
     let recovered = recover_pair(&journal_path, png, json)?;
-    // Stage new payloads under unique names; nothing user-visible yet.
-    let staged_png = stage_temp(parent, new_png)?;
-    let staged_json = stage_temp(parent, new_json)?;
+    if !overwrite {
+        ensure!(
+            !png.try_exists()? && !json.try_exists()?,
+            "export target exists: {}",
+            png.display()
+        );
+    }
     let journal = PairJournal {
         png_target: png.to_path_buf(),
         json_target: json.to_path_buf(),
-        old_png: fs::read(png).ok(),
-        old_json: fs::read(json).ok(),
+        old_png: read_existing(png)?,
+        old_json: read_existing(json)?,
         new_png: new_png.to_vec(),
         new_json: new_json.to_vec(),
     };
-    write_journal(&journal_path, &journal)?;
+    atomic_write(&journal_path, &serde_json::to_vec(&journal)?)?;
     if fail == FailPoint::BeforePngRename {
         anyhow::bail!("injected failure before PNG rename (old pair untouched)");
     }
-    if let Err(e) = fs::rename(&staged_png, png).context("PNG rename failed") {
-        cleanup_pair(&journal_path, &[&staged_png, &staged_json]);
+    if let Err(e) = write_export(png, new_png, overwrite).context("PNG rename failed") {
+        fs::remove_file(&journal_path)?;
         return Err(e);
     }
     // Test-only real-PID crash barrier (absent in production builds).
@@ -518,7 +479,6 @@ fn commit_pair(
                 // Exit code 42 marks barrier-timeout (parent should have
                 // killed first; tests treat timeout as a coordination miss,
                 // still recoverable, but report the gap truthfully).
-                let _ = fs::remove_file(&staged_json);
                 std::process::exit(42);
             }
             let _ = fs::remove_file(&marker);
@@ -526,47 +486,19 @@ fn commit_pair(
     }
     if fail == FailPoint::BetweenRenames {
         // PNG is new, JSON is old: restore the old PNG so the pair matches.
-        if let Some(old) = &journal.old_png {
-            let _ = atomic_write(png, old);
-        } else {
-            let _ = fs::remove_file(png);
-        }
+        restore_side(png, journal.old_png.as_deref())?;
         anyhow::bail!("injected failure between renames (old pair restored)");
     }
-    if let Err(e) = fs::rename(&staged_json, json).context("JSON rename failed") {
-        if let Some(old) = &journal.old_png {
-            let _ = atomic_write(png, old);
-        } else {
-            let _ = fs::remove_file(png);
-        }
-        cleanup_pair(&journal_path, &[&staged_json]);
+    if let Err(e) = write_export(json, new_json, overwrite).context("JSON rename failed") {
+        restore_side(png, journal.old_png.as_deref())?;
+        fs::remove_file(&journal_path)?;
         return Err(e);
     }
     if fail == FailPoint::BeforeJournalRemove {
         anyhow::bail!("injected failure before journal removal (pair complete)");
     }
-    cleanup_pair(&journal_path, &[]);
+    fs::remove_file(&journal_path)?;
     Ok(recovered)
-}
-fn stage_temp(parent: &Path, bytes: &[u8]) -> Result<PathBuf> {
-    let mut file = tempfile::Builder::new()
-        .suffix(".dust-stage")
-        .tempfile_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    Ok(file.into_temp_path().keep()?)
-}
-fn write_journal(path: &Path, journal: &PairJournal) -> Result<()> {
-    let bytes = serde_json::to_vec(journal)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
-    Ok(())
 }
 /// Recover an interrupted pair commit. Returns true when a journal was
 /// found and resolved. A journal whose new bytes already match both targets
@@ -600,46 +532,36 @@ fn recover_pair(journal_path: &Path, png: &Path, json: &Path) -> Result<bool> {
             json.display()
         );
     }
-    let png_now = fs::read(&journal.png_target).ok();
-    let json_now = fs::read(&journal.json_target).ok();
+    let png_now = read_existing(png)?;
+    let json_now = read_existing(json)?;
     if png_now.as_deref() == Some(journal.new_png.as_slice())
         && json_now.as_deref() == Some(journal.new_json.as_slice())
     {
-        cleanup_pair(journal_path, &[]);
+        fs::remove_file(journal_path)?;
         return Ok(true);
     }
-    restore_side(&journal.png_target, journal.old_png.as_deref());
-    restore_side(&journal.json_target, journal.old_json.as_deref());
-    cleanup_pair(journal_path, &[]);
+    restore_side(&journal.png_target, journal.old_png.as_deref())?;
+    restore_side(&journal.json_target, journal.old_json.as_deref())?;
+    fs::remove_file(journal_path)?;
     Ok(true)
 }
-fn restore_side(target: &Path, old: Option<&[u8]>) {
-    match old {
-        Some(bytes) => {
-            let _ = atomic_write(target, bytes);
-        }
-        None => {
-            let _ = fs::remove_file(target);
-        }
+fn read_existing(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
 }
-fn cleanup_pair(journal_path: &Path, staged: &[&PathBuf]) {
-    for s in staged {
-        let _ = fs::remove_file(s);
+
+fn restore_side(target: &Path, old: Option<&[u8]>) -> Result<()> {
+    match old {
+        Some(bytes) => atomic_write(target, bytes),
+        None => match fs::remove_file(target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        },
     }
-    // Best effort: sweep orphaned staged temps from crashed runs. The
-    // `.dust-stage` suffix is unique to this commit protocol.
-    if let Some(parent) = journal_path.parent()
-        && let Ok(entries) = fs::read_dir(parent)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.extension().and_then(|e| e.to_str()) == Some("dust-stage") {
-                let _ = fs::remove_file(&p);
-            }
-        }
-    }
-    let _ = fs::remove_file(journal_path);
 }
 /// Refuse symlinked lock/journal sidecars: following them could lock or
 /// truncate files outside the workspace. `persist` renames already replace
@@ -665,30 +587,23 @@ pub fn composite_filtered(
     frame: usize,
     layers: Option<&[usize]>,
 ) -> Result<Vec<Color>> {
-    let f = doc
-        .frames
-        .get(frame)
-        .ok_or_else(|| anyhow::anyhow!("frame out of range"))?;
+    let Some(selected) = layers else {
+        return doc.composite(frame);
+    };
+    let f = doc.frames.get(frame).context("frame out of range")?;
+    ensure!(
+        selected.iter().all(|&i| i < doc.layers.len()),
+        "layer out of range"
+    );
     let mut pixels = vec![[0; 4]; (doc.width * doc.height) as usize];
-    match layers {
-        None => Ok(doc.composite(frame)?),
-        Some(sel) => {
-            for li in sel {
-                let l = doc
-                    .layers
-                    .get(*li)
-                    .ok_or_else(|| anyhow::anyhow!("layer out of range"))?;
-                let cel = f
-                    .cels
-                    .get(*li)
-                    .ok_or_else(|| anyhow::anyhow!("cel/layer mismatch"))?;
-                for (dst, src) in pixels.iter_mut().zip(cel.iter()) {
-                    *dst = crate::engine::over(*dst, *src, l.opacity);
-                }
+    for (i, layer) in doc.layers.iter().enumerate() {
+        if selected.contains(&i) {
+            for (dst, &src) in pixels.iter_mut().zip(f.cels[i].iter()) {
+                *dst = crate::engine::over(*dst, src, layer.opacity);
             }
-            Ok(pixels)
         }
     }
+    Ok(pixels)
 }
 
 fn scaled_rgba(pixels: Vec<Color>, w: u32, h: u32, scale: u32) -> Result<RgbaImage> {
@@ -729,9 +644,18 @@ pub fn export_png_filtered(
     layers: Option<&[usize]>,
     scale: u32,
 ) -> Result<()> {
+    atomic_write(path, &png_filtered(doc, frame, layers, scale)?)
+}
+
+pub(crate) fn png_filtered(
+    doc: &Document,
+    frame: usize,
+    layers: Option<&[usize]>,
+    scale: u32,
+) -> Result<Vec<u8>> {
     let px = composite_filtered(doc, frame, layers)?;
     let img = scaled_rgba(px, doc.width, doc.height, scale)?;
-    atomic_write(path, &encode_png(&img)?)
+    encode_png(&img)
 }
 
 /// Reindex tags for an ordered export selection. For each original tag, the
@@ -769,10 +693,40 @@ pub fn export_sheet_filtered(
     layers: Option<&[usize]>,
     scale: u32,
 ) -> Result<serde_json::Value> {
-    use std::io::Cursor;
+    let sheet = render_sheet(doc, path, &order, columns, padding, layers, scale)?;
+    sheet.write(path, true, FailPoint::None)?;
+    Ok(sheet.metadata)
+}
+
+pub(crate) struct RenderedSheet {
+    png: Vec<u8>,
+    metadata: serde_json::Value,
+}
+impl RenderedSheet {
+    pub(crate) fn write(&self, path: &Path, overwrite: bool, fail: FailPoint) -> Result<bool> {
+        commit_pair(
+            path,
+            &path.with_extension("json"),
+            &self.png,
+            &serde_json::to_vec_pretty(&self.metadata)?,
+            overwrite,
+            fail,
+        )
+    }
+}
+
+pub(crate) fn render_sheet(
+    doc: &Document,
+    path: &Path,
+    order: &[usize],
+    columns: usize,
+    padding: u32,
+    layers: Option<&[usize]>,
+    scale: u32,
+) -> Result<RenderedSheet> {
     ensure!(!order.is_empty(), "export selects no frames");
     ensure!(order.len() <= 1024, "export selects too many frames");
-    for i in &order {
+    for i in order {
         ensure!(*i < doc.frames.len(), "export frame {i} out of range");
     }
     let json_path = path.with_extension("json");
@@ -805,18 +759,12 @@ pub fn export_sheet_filtered(
         let dur = doc.frames[*src].duration_ms;
         frames_meta.push(serde_json::json!({"filename":format!("{}-{}",doc.name,k),"frame":{"x":x,"y":y,"w":cw,"h":ch},"rotated":false,"trimmed":false,"spriteSourceSize":{"x":0,"y":0,"w":cw,"h":ch},"sourceSize":{"w":cw,"h":ch},"duration":dur}));
     }
-    let tags = reindex_tags(&doc.tags, &order);
+    let tags = reindex_tags(&doc.tags, order);
     let meta = serde_json::json!({"frames":frames_meta,"meta":{"app":"Dust","version":"1","image":path.file_name().unwrap_or_default().to_string_lossy(),"format":"RGBA8888","size":{"w":w,"h":h},"scale":scale.to_string(),"frameTags":tags.iter().map(|t|serde_json::json!({"name":t.name,"from":t.from,"to":t.to,"direction":"forward"})).collect::<Vec<_>>()}});
-    let mut out = Cursor::new(vec![]);
-    sheet.write_to(&mut out, image::ImageFormat::Png)?;
-    commit_pair(
-        path,
-        &json_path,
-        &out.into_inner(),
-        &serde_json::to_vec_pretty(&meta)?,
-        FailPoint::None,
-    )?;
-    Ok(meta)
+    Ok(RenderedSheet {
+        png: encode_png(&sheet)?,
+        metadata: meta,
+    })
 }
 
 pub fn export_gif_filtered(
@@ -826,8 +774,17 @@ pub fn export_gif_filtered(
     layers: Option<&[usize]>,
     scale: u32,
 ) -> Result<()> {
+    atomic_write(path, &gif_filtered(doc, &order, layers, scale)?)
+}
+
+pub(crate) fn gif_filtered(
+    doc: &Document,
+    order: &[usize],
+    layers: Option<&[usize]>,
+    scale: u32,
+) -> Result<Vec<u8>> {
     ensure!(!order.is_empty(), "export selects no frames");
-    for i in &order {
+    for i in order {
         ensure!(*i < doc.frames.len(), "export frame {i} out of range");
     }
     ensure!((1..=32).contains(&scale), "scale must be 1..32");
@@ -835,7 +792,7 @@ pub fn export_gif_filtered(
     {
         let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut out, 10);
         encoder.set_repeat(image::codecs::gif::Repeat::Infinite)?;
-        for src in &order {
+        for src in order {
             let px = composite_filtered(doc, *src, layers)?;
             let img = scaled_rgba(px, doc.width, doc.height, scale)?;
             encoder.encode_frame(image::Frame::from_parts(
@@ -846,9 +803,12 @@ pub fn export_gif_filtered(
             ))?;
         }
     }
-    atomic_write(path, &out)
+    Ok(out)
 }
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_export(path, bytes, true)
+}
+pub(crate) fn write_export(path: &Path, bytes: &[u8], overwrite: bool) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -856,7 +816,18 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path).map_err(|e| e.error)?;
+    if overwrite {
+        file.persist(path)
+    } else {
+        file.persist_noclobber(path)
+    }
+    .map_err(|e| {
+        if !overwrite && e.error.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("export target exists: {}", path.display())
+        } else {
+            anyhow::anyhow!("writing {}: {}", path.display(), e.error)
+        }
+    })?;
     Ok(())
 }
 pub fn palette_gpl(colors: &[Color]) -> String {

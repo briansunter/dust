@@ -927,3 +927,39 @@ fn legacy_sheet_wide_cells_match_filtered_geometry() {
     );
     assert_eq!(img.get_pixel(1, 10).0, colors[2]);
 }
+
+#[test]
+fn sheet_recovery_preserves_unrelated_files_and_retries_read_errors() {
+    use dust::io::{FailPoint, export_sheet_inner};
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("sprite.png");
+    let json = png.with_extension("json");
+    let journal = png.with_extension("sheet.journal");
+    let other = dir.path().join("other.dust-stage");
+    std::fs::write(&other, b"another export").unwrap();
+    let doc = pair_doc("sprite", [1, 2, 3, 255]);
+    assert!(export_sheet_inner(&doc, &png, 1, 0, FailPoint::BeforePngRename).is_err());
+    std::fs::create_dir(&json).unwrap();
+    assert!(io::export_sheet(&doc, &png, 1, 0).is_err());
+    assert!(journal.is_file());
+    std::fs::remove_dir(&json).unwrap();
+    io::export_sheet(&doc, &png, 1, 0).unwrap();
+    assert!(!journal.exists());
+    assert_eq!(std::fs::read(other).unwrap(), b"another export");
+}
+
+#[test]
+fn layer_filter_respects_stack_order_opacity_and_duplicates() {
+    let mut doc = pair_doc("layers", [200, 10, 20, 255]);
+    let mut top = doc.layers[0].clone();
+    top.visible = false;
+    top.opacity = 128;
+    doc.layers.push(top);
+    let n = (doc.width * doc.height) as usize;
+    doc.frames[0]
+        .cels
+        .push(std::sync::Arc::new(vec![[10, 20, 200, 255]; n]));
+    let filtered = io::composite_filtered(&doc, 0, Some(&[1, 0, 1])).unwrap();
+    doc.layers[1].visible = true;
+    assert_eq!(filtered, doc.composite(0).unwrap());
+}

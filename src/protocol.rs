@@ -3,7 +3,7 @@ use crate::{
     engine::{Command, Document, Editor, Region},
     io::{self, FileStamp},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
 use serde_json::{Value, json};
 use std::{
@@ -27,18 +27,18 @@ impl Session {
             root: root.canonicalize()?,
             path: None,
             stamp: None,
-            saved_revision: None,
+            saved_revision: Some(0),
         })
     }
     pub fn dirty(&self) -> bool {
-        self.saved_revision != Some(self.editor.revision)
+        self.saved_revision != Some(self.editor.content_revision)
     }
     pub fn open(&mut self, path: &Path) -> Result<()> {
         let (doc, stamp) = io::load(path)?;
         self.replace(doc)?;
         self.path = Some(path.to_path_buf());
         self.stamp = Some(stamp);
-        self.saved_revision = Some(self.editor.revision);
+        self.saved_revision = Some(self.editor.content_revision);
         Ok(())
     }
     pub fn replace(&mut self, doc: Document) -> Result<()> {
@@ -46,6 +46,7 @@ impl Session {
         let revision = self.editor.revision + 1;
         self.editor = Editor::new(doc)?;
         self.editor.revision = revision;
+        self.editor.content_revision = revision;
         self.path = None;
         self.stamp = None;
         self.saved_revision = None;
@@ -60,10 +61,11 @@ impl Session {
         let stamp = io::save(path, &self.editor.doc, self.editor.revision, expected)?;
         self.path = Some(path.to_owned());
         self.stamp = Some(stamp);
-        self.saved_revision = Some(self.editor.revision);
+        self.saved_revision = Some(self.editor.content_revision);
         Ok(())
     }
     pub fn call(&mut self, name: &str, args: Value) -> Result<Value> {
+        ensure!(args.is_object(), "arguments must be an object");
         match name {
             "document_new" => {
                 let name = args
@@ -128,20 +130,22 @@ impl Session {
                         && r.y as u64 + r.height as u64 <= d.height as u64,
                     "region outside canvas"
                 );
-                let pixels = if let Some(l) = args.get("layer") {
-                    d.frames
-                        .get(f)
-                        .and_then(|f| f.cels.get(l.as_u64()? as usize))
-                        .ok_or_else(|| anyhow::anyhow!("invalid frame/layer"))?
-                        .as_ref()
-                        .clone()
-                } else {
-                    d.composite(f)?
-                };
-                let rows: Vec<_> = (0..r.height)
+                let frame = d.frames.get(f).context("frame out of range")?;
+                let layer = args
+                    .get("layer")
+                    .map(|_| {
+                        let index = usize::try_from(number(&args, "layer")?)?;
+                        frame.cels.get(index).context("layer out of range")
+                    })
+                    .transpose()?;
+                let rows: Vec<Vec<_>> = (0..r.height)
                     .map(|y| {
                         let start = ((r.y as u32 + y) * d.width + r.x as u32) as usize;
-                        pixels[start..start + r.width as usize].to_vec()
+                        let range = start..start + r.width as usize;
+                        match layer {
+                            Some(cel) => cel[range].to_vec(),
+                            None => range.map(|index| d.composite_pixel(frame, index)).collect(),
+                        }
                     })
                     .collect();
                 return Ok(json!({"revision":self.editor.revision,"rect":r,"rows":rows}));
@@ -150,11 +154,7 @@ impl Session {
                 // Compatible extension: legacy {frame, scale} still works.
                 // Contact-sheet mode: {contact_sheet:true, columns, scale,
                 // padding, tag/range/frames}.
-                if args
-                    .get("contact_sheet")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                {
+                if option(&args, "contact_sheet", false)? {
                     let opts: PreviewOpts = serde_json::from_value(args.clone())?;
                     let render = asset::render_preview(&self.editor.doc, &opts)?;
                     match render.png {
@@ -185,8 +185,8 @@ impl Session {
                 // for efficient animation inspection: {tag, range, frames} picks
                 // the frame to render (first of the selection).
                 let frame = resolve_preview_frame(&self.editor.doc, &args)?;
-                let scale = args.get("scale").and_then(Value::as_u64).unwrap_or(4);
-                let bytes = io::png(&self.editor.doc, frame, u32::try_from(scale)?)?;
+                let scale = option(&args, "scale", 4u32)?;
+                let bytes = io::png(&self.editor.doc, frame, scale)?;
                 return Ok(
                     json!({"mimeType":"image/png","data":base64::engine::general_purpose::STANDARD.encode(bytes),"revision":self.editor.revision}),
                 );
@@ -201,104 +201,51 @@ impl Session {
             }
             "export" => {
                 let p = io::workspace_path(&self.root, string(&args, "path")?)?;
-                let fail_if_exists = args
-                    .get("fail_if_exists")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let overwrite = args
-                    .get("overwrite")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                // Preflight overwrite guards before any IO.
-                let target_exists = |q: &std::path::Path| q.exists();
                 let d = &self.editor.doc;
+                let overwrite = option(&args, "overwrite", true)?;
+                let fail_if_exists = option(&args, "fail_if_exists", false)?;
+                let overwrite = overwrite && !fail_if_exists;
+                let scale = option(&args, "scale", 1u32)?;
+                ensure!((1..=32).contains(&scale), "scale must be 1..32");
+                let layers = resolve_export_layers(d, &args)?;
                 match string(&args, "format")? {
-                    "png" => {
-                        let frame = resolve_export_png_frame(d, &args)?;
-                        let layers = resolve_export_layers(d, &args)?;
-                        let scale = args
-                            .get("scale")
-                            .and_then(Value::as_u64)
-                            .map(u32::try_from)
-                            .transpose()?
-                            .unwrap_or(1);
-                        ensure!((1..=32).contains(&scale), "scale must be 1..32");
-                        if fail_if_exists && target_exists(&p) {
-                            bail!("export target exists: {}", p.display());
-                        }
-                        if !overwrite && target_exists(&p) {
-                            bail!("export target exists and overwrite:false: {}", p.display());
-                        }
-                        io::export_png_filtered(d, &p, frame, layers.as_deref(), scale)?;
-                    }
                     "sheet" => {
                         let metadata = p.with_extension("json");
                         ensure!(
-                            !io::is_json_sheet_target(&p),
-                            "sheet PNG path must not use a .json extension: PNG and JSON targets would alias"
+                            !io::is_json_sheet_target(&p)
+                                && !io::sheet_targets_alias(&p, &metadata),
+                            "sheet PNG and JSON targets would alias"
                         );
-                        ensure!(
-                            !io::sheet_targets_alias(&p, &metadata),
-                            "sheet PNG path must not alias its JSON metadata: PNG and JSON targets would alias"
-                        );
-                        let rel = metadata.strip_prefix(&self.root)?.to_string_lossy();
-                        io::workspace_path(&self.root, &rel)?;
+                        io::workspace_path(
+                            &self.root,
+                            &metadata.strip_prefix(&self.root)?.to_string_lossy(),
+                        )?;
                         let order = resolve_export_order(d, &args)?;
-                        let layers = resolve_export_layers(d, &args)?;
-                        let scale = args
-                            .get("scale")
-                            .and_then(Value::as_u64)
-                            .map(u32::try_from)
-                            .transpose()?
-                            .unwrap_or(1);
-                        ensure!((1..=32).contains(&scale), "scale must be 1..32");
-                        if fail_if_exists && (target_exists(&p) || target_exists(&metadata)) {
-                            bail!("export target exists: {}", p.display());
-                        }
-                        if !overwrite && (target_exists(&p) || target_exists(&metadata)) {
-                            bail!("export target exists and overwrite:false: {}", p.display());
-                        }
-                        io::export_sheet_filtered(
+                        let columns = option(&args, "columns", order.len())?;
+                        let padding = option(&args, "padding", 0)?;
+                        let sheet = io::render_sheet(
                             d,
                             &p,
-                            order,
-                            args.get("columns")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(d.frames.len() as u64)
-                                as usize,
-                            u32::try_from(
-                                args.get("padding").and_then(Value::as_u64).unwrap_or(0),
-                            )?,
+                            &order,
+                            columns,
+                            padding,
                             layers.as_deref(),
                             scale,
                         )?;
+                        sheet.write(&p, overwrite, io::FailPoint::None)?;
+                    }
+                    "png" => {
+                        let frame = resolve_export_png_frame(d, &args)?;
+                        let bytes = io::png_filtered(d, frame, layers.as_deref(), scale)?;
+                        io::write_export(&p, &bytes, overwrite)?;
                     }
                     "gif" => {
-                        let order = resolve_export_order(d, &args)?;
-                        let layers = resolve_export_layers(d, &args)?;
-                        let scale = args
-                            .get("scale")
-                            .and_then(Value::as_u64)
-                            .map(u32::try_from)
-                            .transpose()?
-                            .unwrap_or(1);
-                        ensure!((1..=32).contains(&scale), "scale must be 1..32");
-                        if fail_if_exists && target_exists(&p) {
-                            bail!("export target exists: {}", p.display());
-                        }
-                        if !overwrite && target_exists(&p) {
-                            bail!("export target exists and overwrite:false: {}", p.display());
-                        }
-                        io::export_gif_filtered(d, &p, order, layers.as_deref(), scale)?;
+                        let frames = resolve_export_order(d, &args)?;
+                        let bytes = io::gif_filtered(d, &frames, layers.as_deref(), scale)?;
+                        io::write_export(&p, &bytes, overwrite)?;
                     }
                     "palette" => {
-                        if fail_if_exists && target_exists(&p) {
-                            bail!("export target exists: {}", p.display());
-                        }
-                        if !overwrite && target_exists(&p) {
-                            bail!("export target exists and overwrite:false: {}", p.display());
-                        }
-                        io::atomic_write(&p, io::palette_gpl(&d.palette).as_bytes())?
+                        io::write_export(&p, io::palette_gpl(&d.palette).as_bytes(), overwrite)?
                     }
                     other => bail!("unknown export format {other}"),
                 }
@@ -331,10 +278,7 @@ impl Session {
         if let Some(pv) = &parsed.preview {
             asset::validate_preview(pv)?;
         }
-        let before_hash = asset::composite_hash(&self.editor.doc);
         let before_rev = self.editor.revision;
-        let before_path = self.path.clone();
-        let before_saved = self.saved_revision;
         let outcome = asset::build_compose(&parsed)?;
         // Render preview scratch BEFORE commit.
         let render: Option<PreviewRender> = if let Some(pv) = &parsed.preview {
@@ -344,20 +288,12 @@ impl Session {
         };
         let new_hash = asset::composite_hash(&outcome.doc);
         if dry {
-            // Exact same candidate, nothing changes (history/dirty/path).
-            ensure!(
-                self.editor.revision == before_rev
-                    && self.path == before_path
-                    && self.saved_revision == before_saved
-                    && asset::composite_hash(&self.editor.doc) == before_hash,
-                "dry_run mutated session"
-            );
-            let (preview_json, _png) = preview_envelope(render.as_ref(), before_rev);
+            let preview_json = preview_envelope(render.as_ref(), before_rev);
             return Ok(json!({
                 "revision": before_rev,
                 "dry_run": true,
                 "predicted_revision": before_rev + 1,
-                "hash": before_hash,
+                "hash": asset::composite_hash(&self.editor.doc),
                 "candidate_hash": new_hash,
                 "stats": {"frames": outcome.doc.frames.len(), "layers": outcome.doc.layers.len(),
                     "cels_written": outcome.cels_written, "pixels_set": outcome.pixels_set,
@@ -379,12 +315,12 @@ impl Session {
         self.saved_revision = None;
         let rev = self.editor.revision;
         let doc = &self.editor.doc;
-        let (preview_json, _png) = preview_envelope(render.as_ref(), rev);
+        let preview_json = preview_envelope(render.as_ref(), rev);
         // Stats: raw cel pixels_set (non-transparent writes), distinct from composites.
         Ok(json!({
             "revision": rev,
             "dry_run": false,
-            "hash": asset::composite_hash(doc),
+            "hash": new_hash,
             "stats": {"frames": doc.frames.len(), "layers": doc.layers.len(),
                 "cels_written": outcome.cels_written, "pixels_set": outcome.pixels_set,
                 "palette_size": doc.palette.len()},
@@ -409,9 +345,7 @@ impl Session {
         if let Some(pv) = &parsed.preview {
             asset::validate_preview(pv)?;
         }
-        let before_hash = asset::composite_hash(&self.editor.doc);
         let before_rev = self.editor.revision;
-        let undo_len = self.editor.summary()["undo"].as_u64().unwrap_or(0);
         let mut candidate = self.editor.doc.clone();
         let root = self.root.clone();
         let outcome = asset::apply_ops_to_doc(&mut candidate, &parsed.ops, &root)?;
@@ -423,17 +357,12 @@ impl Session {
         };
         let new_hash = asset::composite_hash(&candidate);
         if dry {
-            ensure!(
-                self.editor.revision == before_rev
-                    && asset::composite_hash(&self.editor.doc) == before_hash,
-                "dry_run mutated session"
-            );
-            let (preview_json, _png) = preview_envelope(render.as_ref(), before_rev);
+            let preview_json = preview_envelope(render.as_ref(), before_rev);
             return Ok(json!({
                 "revision": before_rev,
                 "dry_run": true,
                 "predicted_revision": before_rev + 1,
-                "hash": before_hash,
+                "hash": asset::composite_hash(&self.editor.doc),
                 "candidate_hash": new_hash,
                 "stats": {"frames": candidate.frames.len(), "layers": candidate.layers.len(),
                     "cels_written": outcome.cels_written, "pixels_set": outcome.pixels_set,
@@ -454,16 +383,12 @@ impl Session {
         let label = format!("asset_patch({} ops)", parsed.ops.len());
         self.editor.commit(candidate, label);
         let rev = self.editor.revision;
-        debug_assert_eq!(
-            self.editor.summary()["undo"].as_u64().unwrap_or(0),
-            undo_len + 1
-        );
         let doc = &self.editor.doc;
-        let (preview_json, _png) = preview_envelope(render.as_ref(), rev);
+        let preview_json = preview_envelope(render.as_ref(), rev);
         Ok(json!({
             "revision": rev,
             "dry_run": false,
-            "hash": asset::composite_hash(doc),
+            "hash": new_hash,
             "stats": {"frames": doc.frames.len(), "layers": doc.layers.len(),
                 "cels_written": outcome.cels_written, "pixels_set": outcome.pixels_set,
                 "palette_size": doc.palette.len(),
@@ -479,32 +404,16 @@ impl Session {
     }
 }
 
-fn preview_envelope(render: Option<&PreviewRender>, revision: u64) -> (Value, Option<Vec<u8>>) {
-    match render {
-        None => (Value::Null, None),
-        Some(r) => match &r.png {
-            Some(bytes) => (
-                json!({
-                    "mode": "contact_sheet",
-                    "columns": r.columns, "scale": r.scale,
-                    "frames": r.frames, "width": r.width, "height": r.height,
-                    "revision": revision,
-                    "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                }),
-                Some(bytes.clone()),
-            ),
-            None => (
-                json!({
-                    "mode": "contact_sheet",
-                    "columns": r.columns, "scale": r.scale,
-                    "frames": r.frames, "width": r.width, "height": r.height,
-                    "revision": revision,
-                    "preview_omitted": r.omitted,
-                }),
-                None,
-            ),
-        },
+fn preview_envelope(render: Option<&PreviewRender>, revision: u64) -> Value {
+    let Some(r) = render else { return Value::Null };
+    let mut meta = json!({"mode": "contact_sheet", "columns": r.columns, "scale": r.scale,
+        "frames": r.frames, "width": r.width, "height": r.height, "revision": revision});
+    if let Some(bytes) = &r.png {
+        meta["data"] = json!(base64::engine::general_purpose::STANDARD.encode(bytes));
+    } else {
+        meta["preview_omitted"] = json!(r.omitted);
     }
+    meta
 }
 
 fn parse_layer_ref(v: &Value) -> Result<asset::LayerRef> {
@@ -516,36 +425,44 @@ fn parse_frame_ref(v: &Value) -> Result<asset::FrameRef> {
 }
 
 fn resolve_preview_frame(doc: &Document, args: &Value) -> Result<usize> {
+    ensure!(
+        ["frame", "tag", "range", "frames"]
+            .iter()
+            .filter(|key| args.get(**key).is_some())
+            .count()
+            <= 1,
+        "preview requires at most one frame selector"
+    );
     if let Some(v) = args.get("frame") {
         if v.is_number() || v.is_object() {
             return asset::resolve_frame(doc, &parse_frame_ref(v)?);
         }
         bail!("frame must be an integer or tag selector");
     }
-    if let Some(t) = args.get("tag").and_then(Value::as_str) {
+    if args.get("tag").is_some() {
+        let t = string(args, "tag")?;
         return asset::resolve_frame(doc, &parse_frame_ref(&json!({"tag": t}))?);
     }
     if let Some(r) = args.get("range") {
         let range: [usize; 2] = serde_json::from_value(r.clone())?;
         ensure!(range[0] <= range[1], "range requires from<=to");
-        ensure!(range[0] < doc.frames.len(), "preview range out of bounds");
+        ensure!(range[1] < doc.frames.len(), "preview range out of bounds");
         return Ok(range[0]);
     }
-    if let Some(list) = args.get("frames").and_then(Value::as_array) {
-        ensure!(!list.is_empty(), "frames must not be empty");
-        return asset::resolve_frame(doc, &parse_frame_ref(&list[0])?);
+    if args.get("frames").is_some() {
+        return Ok(resolve_export_order(doc, args)?[0]);
     }
     Ok(0)
 }
 
 fn resolve_export_png_frame(doc: &Document, args: &Value) -> Result<usize> {
     let has_frame = args.get("frame").is_some();
-    let has_tag = args.get("tag").and_then(Value::as_str).is_some();
+    let has_tag = args.get("tag").is_some();
     if has_frame && has_tag {
         bail!("export png: frame and tag are mutually exclusive");
     }
     if has_tag {
-        let t = args.get("tag").and_then(Value::as_str).unwrap();
+        let t = string(args, "tag")?;
         return asset::resolve_frame(doc, &parse_frame_ref(&json!({"tag": t}))?);
     }
     match args.get("frame") {
@@ -555,7 +472,7 @@ fn resolve_export_png_frame(doc: &Document, args: &Value) -> Result<usize> {
 }
 
 fn resolve_export_order(doc: &Document, args: &Value) -> Result<Vec<usize>> {
-    let has_tag = args.get("tag").and_then(Value::as_str).is_some();
+    let has_tag = args.get("tag").is_some();
     let has_range = args.get("frame_range").is_some();
     let has_list = args.get("frames").is_some();
     let count = [has_tag, has_range, has_list]
@@ -567,7 +484,7 @@ fn resolve_export_order(doc: &Document, args: &Value) -> Result<Vec<usize>> {
         "export selects at most one of tag/frame_range/frames"
     );
     if has_tag {
-        let t = args.get("tag").and_then(Value::as_str).unwrap();
+        let t = string(args, "tag")?;
         return asset::resolve_frames(doc, &serde_json::from_value(json!({"tag": t}))?);
     }
     if has_range {
@@ -577,7 +494,9 @@ fn resolve_export_order(doc: &Document, args: &Value) -> Result<Vec<usize>> {
         return Ok((r[0]..=r[1]).collect());
     }
     if has_list {
-        let list = args.get("frames").and_then(Value::as_array).unwrap();
+        let list = args["frames"]
+            .as_array()
+            .context("frames must be an array")?;
         ensure!(!list.is_empty(), "frames must not be empty");
         ensure!(list.len() <= 1024, "frames exceed 1024 entries");
         let mut out = Vec::with_capacity(list.len());
@@ -610,6 +529,12 @@ fn string<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("{key} must be a string"))
+}
+fn option<'a, T: serde::Deserialize<'a>>(args: &'a Value, key: &str, default: T) -> Result<T> {
+    match args.get(key) {
+        Some(value) => T::deserialize(value).with_context(|| format!("invalid {key}")),
+        None => Ok(default),
+    }
 }
 fn number(v: &Value, key: &str) -> Result<u64> {
     v.get(key)
@@ -835,25 +760,35 @@ pub fn serve(session: Shared, mcp: bool) -> Result<()> {
         if count == 0 {
             break;
         }
-        ensure!(count <= 8 * 1024 * 1024, "request exceeds 8 MiB");
-        let reply = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(req) => {
-                if mcp {
-                    rpc(&session, req)
-                } else {
-                    let name = req.get("tool").and_then(Value::as_str).unwrap_or("");
-                    let args = req.get("arguments").cloned().unwrap_or(json!({}));
-                    Some(match session.lock().unwrap().call(name, args) {
-                        Ok(v) => json!({"ok":true,"result":v}),
-                        Err(e) => json!({"ok":false,"error":e.to_string()}),
-                    })
-                }
+        let reply = if count > 8 * 1024 * 1024 {
+            if !bytes.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
             }
-            Err(e) => Some(if mcp {
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}})
+            Some(if mcp {
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"request exceeds 8 MiB"}})
             } else {
-                json!({"ok":false,"error":e.to_string()})
-            }),
+                json!({"ok":false,"error":"request exceeds 8 MiB"})
+            })
+        } else {
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(req) => {
+                    if mcp {
+                        rpc(&session, req)
+                    } else {
+                        let name = req.get("tool").and_then(Value::as_str).unwrap_or("");
+                        let args = req.get("arguments").cloned().unwrap_or(json!({}));
+                        Some(match session.lock().unwrap().call(name, args) {
+                            Ok(v) => json!({"ok":true,"result":v}),
+                            Err(e) => json!({"ok":false,"error":e.to_string()}),
+                        })
+                    }
+                }
+                Err(e) => Some(if mcp {
+                    json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}})
+                } else {
+                    json!({"ok":false,"error":e.to_string()})
+                }),
+            }
         };
         if let Some(v) = reply {
             serde_json::to_writer(&mut out, &v)?;

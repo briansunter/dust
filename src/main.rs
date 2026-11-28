@@ -38,39 +38,38 @@ enum Mode {
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let mode = cli.command.unwrap_or(Mode::Studio {
+        file: None,
+        mcp: false,
+    });
+    if let Mode::Schema { tool } = &mode {
+        let schema = match tool.as_deref() {
+            None => dust::protocol::tools_list(),
+            Some("asset" | "asset_schema" | "asset_compose" | "asset_patch") => {
+                dust::asset::asset_schemas()
+            }
+            Some("command" | "command_schema" | "edit") => {
+                serde_json::to_value(schemars::schema_for!(dust::engine::Command))?
+            }
+            Some(name) => dust::protocol::tools_list()["tools"]
+                .as_array()
+                .expect("tool catalog")
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("unknown tool {name}; run dust schema to list tools")
+                })?["inputSchema"]
+                .clone(),
+        };
+        println!("{}", serde_json::to_string_pretty(&schema)?);
+        return Ok(());
+    }
     let session = Arc::new(Mutex::new(Session::new(
         &cli.workspace,
         Document::new("Untitled".into(), 32, 32)?,
     )?));
-    match cli.command.unwrap_or(Mode::Studio {
-        file: None,
-        mcp: false,
-    }) {
-        Mode::Schema { tool } => {
-            if let Some(t) = tool {
-                match t.as_str() {
-                    "asset" | "asset_compose" | "asset_patch" | "asset_schema" => println!(
-                        "{}",
-                        serde_json::to_string_pretty(&dust::asset::asset_schemas())?
-                    ),
-                    "command" | "command_schema" | "edit" => println!(
-                        "{}",
-                        serde_json::to_string_pretty(&schemars::schema_for!(
-                            dust::engine::Command
-                        ))?
-                    ),
-                    _ => println!(
-                        "{}",
-                        serde_json::to_string_pretty(&dust::protocol::tools_list())?
-                    ),
-                }
-            } else {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&dust::protocol::tools_list())?
-                )
-            }
-        }
+    match mode {
+        Mode::Schema { .. } => unreachable!("handled above"),
         Mode::Mcp => serve(session, true)?,
         Mode::Run => serve(session, false)?,
         Mode::Demo => {

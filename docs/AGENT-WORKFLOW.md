@@ -1,22 +1,6 @@
-# Dust agent workflow — implemented (whole-asset compose + bulk patch)
+# Dust agent workflow
 
-Status: implemented in source (`src/asset.rs`, `src/protocol.rs`, `src/io.rs`,
-`src/engine.rs`, `src/main.rs`); verified on headless binary
-`evidence/agent-workflow-sheet-fixed/bin/dust-agentic-headless`
-SHA256 `3f5df13c58de7bf83cddd5fa4ded2945f665b07aec2849d3cf03f128317d8081`
-(manifest `.delegation/agent-workflow-source-manifest-6.json`).
-Headless proof (distinct suites, fresh dirs, raw logs in
-`evidence/agent-workflow-sheet-fixed/`): cargo headless 79 (1+14+26+33+5),
-workflow blackbox 55/55, legacy conformance 79/79 skips 0, exports 27/27.
-Bridge MCP art (`evidence/agent-workflow-art-mcp/live/`, 24x24 16-frame courier)
-was created via persistent stdio JSONRPC bridge on prior binary
-`366c908b…1bab0e0` (direct native OpenCode catalog unavailable — `search`
-returned 0 items), then reopened and rectangular-regressed on the new binary
-(`evidence/agent-workflow-final-review/workspace-fresh/`, 27x19 y=10 fix
-proven, jail held). Prior GUI/platform proof is older source and is not
-extended to these features. No release/GUI rebuild, no CI, no perf claims.
-This doc is the exact
-implemented contract; where it differs from the earlier draft, this file wins.
+Use these tools over MCP or as JSONL requests to a persistent `dust run` process.
 
 ## 1. Tools (MCP `tools/call` ≡ CLI `run` JSONL)
 

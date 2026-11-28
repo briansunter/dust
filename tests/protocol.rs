@@ -315,3 +315,129 @@ fn run_sheet_case_variant_alias_rejected_before_mutation() {
         assert_eq!(files, vec![name.to_string()], "{name}: {files:?}");
     }
 }
+
+#[test]
+fn invalid_requests_leave_the_session_usable() {
+    let dir = workdir("request-recovery");
+    for mcp in [false, true] {
+        let mut p = spawn(&[if mcp { "mcp" } else { "run" }], &dir);
+        let call = |name: &str, args: Value| {
+            if mcp {
+                json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}})
+            } else {
+                json!({"tool":name,"arguments":args})
+            }
+        };
+        p.send_raw(&" ".repeat(8 * 1024 * 1024 + 4));
+        let reply = p.recv();
+        if mcp {
+            assert_eq!(reply["error"]["code"], -32600)
+        } else {
+            assert_eq!(reply["ok"], false)
+        }
+        for (tool, args) in [
+            (
+                "export",
+                json!({"format":"gif","path":"a.gif","frames":"all"}),
+            ),
+            (
+                "export",
+                json!({"format":"png","path":"a.png","overwrite":"false"}),
+            ),
+            ("preview", json!({"range":[0,10]})),
+            ("preview", json!({"frames":[0,200]})),
+        ] {
+            p.send(&call(tool, args));
+            let reply = p.recv();
+            if mcp {
+                assert_eq!(reply["result"]["isError"], true)
+            } else {
+                assert_eq!(reply["ok"], false)
+            }
+        }
+        p.send(&call("document_info", json!({})));
+        let reply = p.recv();
+        let state = if mcp {
+            &reply["result"]["structuredContent"]
+        } else {
+            &reply["result"]
+        };
+        assert_eq!(state["revision"], 0);
+        assert!(!dir.join("a.gif").exists() && !dir.join("a.png").exists());
+        p.finish();
+    }
+}
+
+#[test]
+fn undo_and_redo_identify_saved_content_across_branches() {
+    use dust::{engine::Document, protocol::Session};
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::new(dir.path(), Document::new("start".into(), 2, 2).unwrap()).unwrap();
+    assert!(!s.dirty());
+    let rename = |s: &mut Session, name| {
+        s.call(
+            "edit",
+            json!({"expected_revision":s.editor.revision,"commands":[{"op":"rename","name":name}]}),
+        )
+        .unwrap();
+    };
+    rename(&mut s, "saved");
+    s.save(&dir.path().join("project.dust")).unwrap();
+    rename(&mut s, "later");
+    assert!(s.dirty());
+    s.editor.undo().unwrap();
+    assert!(!s.dirty());
+    s.editor.undo().unwrap();
+    assert!(s.dirty());
+    s.editor.redo().unwrap();
+    assert!(!s.dirty());
+    rename(&mut s, "branch");
+    assert!(s.dirty());
+    assert!(!s.editor.can_redo());
+    assert_eq!(s.editor.revision, 6);
+}
+
+#[test]
+fn schema_lookup_works_without_an_art_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let schema = |tool| {
+        Command::new(bin())
+            .arg("--workspace")
+            .arg(dir.path().join("missing"))
+            .args(["schema", tool])
+            .output()
+            .unwrap()
+    };
+    let export = schema("export");
+    assert!(export.status.success());
+    let value: Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(value["required"], json!(["path", "format"]));
+    assert!(!schema("unknown").status.success());
+}
+
+#[test]
+fn concurrent_exports_cannot_replace_a_guarded_output() {
+    use dust::{engine::Document, protocol::Session};
+    use std::sync::Barrier;
+    for format in ["png", "sheet", "gif", "palette"] {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = Barrier::new(2);
+        let args = json!({"format":format,"path":"shared.out","overwrite":false});
+        let winner_count = std::thread::scope(|scope| {
+            let export = || {
+                let doc = Document::new("test".into(), 16, 16).unwrap();
+                let mut session = Session::new(dir.path(), doc).unwrap();
+                barrier.wait();
+                session.call("export", args.clone()).is_ok()
+            };
+            let other = scope.spawn(export);
+            usize::from(export()) + usize::from(other.join().unwrap())
+        });
+        assert_eq!(winner_count, 1, "{format}");
+        assert!(dir.path().join("shared.out").is_file());
+        if format == "sheet" {
+            assert!(dir.path().join("shared.json").is_file());
+            assert!(!dir.path().join("shared.sheet.journal").exists());
+        }
+    }
+}

@@ -1,3 +1,5 @@
+mod shortcuts;
+
 use crate::{
     engine::{Color, Command, Document, Editor, Region, Transform},
     io,
@@ -10,10 +12,6 @@ use std::{
 };
 
 const ACCENT: Color32 = Color32::from_rgb(131, 201, 154);
-/// Skip per-pixel filmstrip thumbnails above this cel size; draw a placeholder
-/// box instead so large timelines never block the UI thread on repaint.
-const THUMB_PIXELS: u32 = 256 * 256;
-
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Pencil,
@@ -62,6 +60,8 @@ struct Snap {
     doc: Document,
     rev: u64,
     dirty: bool,
+    can_undo: bool,
+    can_redo: bool,
 }
 
 pub struct Studio {
@@ -79,12 +79,14 @@ pub struct Studio {
     playing: bool,
     last_tick: Instant,
     zoom: f32,
+    fit_requested: bool,
+    paste_dispatched: bool,
     pan: Vec2,
     last_canvas_rect: Rect,
     texture: Option<egui::TextureHandle>,
     cache: (u64, usize, bool),
     thumb_rev: u64,
-    thumbs: HashMap<usize, Vec<Color>>,
+    thumbs: HashMap<usize, egui::TextureHandle>,
     points: Vec<[i32; 2]>,
     gesture_revision: u64,
     selection: Option<Region>,
@@ -133,6 +135,8 @@ impl Studio {
             playing: false,
             last_tick: Instant::now(),
             zoom: 12.0,
+            fit_requested: false,
+            paste_dispatched: false,
             pan: Vec2::ZERO,
             last_canvas_rect: Rect::ZERO,
             texture: None,
@@ -144,7 +148,7 @@ impl Studio {
             selection: None,
             clipboard: None,
             palette_sel: None,
-            status: "Ready - paint a pixel, or connect an agent with studio --mcp".into(),
+            status: "Ready".into(),
             error: false,
             console: String::from(
                 "[\n  {\"op\":\"rect\",\"frame\":0,\"layer\":0,\"rect\":{\"x\":4,\"y\":4,\"width\":8,\"height\":8},\"color\":[131,201,154,255],\"filled\":true}\n]",
@@ -159,8 +163,8 @@ impl Studio {
             export_padding: 0,
             rename_layer: String::new(),
             tag_name: "idle".into(),
-            tag_from: 0,
-            tag_to: 0,
+            tag_from: 1,
+            tag_to: 1,
             show_help: false,
             #[cfg(test)]
             test_save_as_pick: None,
@@ -187,6 +191,8 @@ impl Studio {
             doc: s.editor.doc.clone(),
             rev: s.editor.revision,
             dirty: s.dirty(),
+            can_undo: s.editor.can_undo(),
+            can_redo: s.editor.can_redo(),
         }
     }
     /// Run a mutation holding the session lock only for the edit itself.
@@ -235,43 +241,49 @@ impl Studio {
     fn ui_add_layer(&mut self, snap: &mut Snap, name: String) {
         let rev = snap.rev;
         self.apply_one(rev, Command::AddLayer { name });
-        self.resync(&mut *snap);
-        self.layer = snap.doc.layers.len() - 1;
+        self.resync(snap);
+        if !self.error {
+            self.layer = snap.doc.layers.len() - 1;
+        }
     }
     fn ui_delete_layer(&mut self, snap: &mut Snap) {
         let (rev, cur) = (snap.rev, self.layer);
         self.apply_one(rev, Command::DeleteLayer { layer: cur });
-        self.resync(&mut *snap);
+        self.resync(snap);
         self.layer = self.layer.min(snap.doc.layers.len() - 1);
     }
     fn ui_merge_down(&mut self, snap: &mut Snap) {
         let (rev, cur) = (snap.rev, self.layer);
         self.apply_one(rev, Command::MergeDown { layer: cur });
-        self.resync(&mut *snap);
-        self.layer = cur.saturating_sub(1).min(snap.doc.layers.len() - 1);
+        self.resync(snap);
+        if !self.error {
+            self.layer = cur.saturating_sub(1).min(snap.doc.layers.len() - 1);
+        }
     }
     fn ui_add_frame(&mut self, snap: &mut Snap, copy: Option<usize>, duration_ms: u32) {
         let rev = snap.rev;
         self.apply_one(rev, Command::AddFrame { copy, duration_ms });
-        self.resync(&mut *snap);
-        self.frame = snap.doc.frames.len() - 1;
+        self.resync(snap);
+        if !self.error {
+            self.frame = snap.doc.frames.len() - 1;
+        }
     }
     fn ui_delete_frame(&mut self, snap: &mut Snap) {
         let rev = snap.rev;
         let cur = self.frame;
         self.apply_one(rev, Command::DeleteFrame { frame: cur });
-        self.resync(&mut *snap);
+        self.resync(snap);
         self.frame = self.frame.min(snap.doc.frames.len() - 1);
     }
     fn ui_undo(&mut self, snap: &mut Snap) {
         let rev = snap.rev;
         self.mutate(rev, "Undone", |s| s.editor.undo());
-        self.resync(&mut *snap);
+        self.resync(snap);
     }
     fn ui_redo(&mut self, snap: &mut Snap) {
         let rev = snap.rev;
         self.mutate(rev, "Redone", |s| s.editor.redo());
-        self.resync(&mut *snap);
+        self.resync(snap);
     }
     /// Layer reorder row. Uses wrapping layout: the four buttons overflow
     /// the 250px inspector in one row and `Delete` clipped offscreen.
@@ -287,7 +299,9 @@ impl Studio {
                         to: cur + 1,
                     },
                 );
-                self.layer += 1;
+                if !self.error {
+                    self.layer += 1;
+                }
             }
             if ui.small_button("Down").clicked() && self.layer > 0 {
                 let cur = self.layer;
@@ -299,13 +313,15 @@ impl Studio {
                         to: cur - 1,
                     },
                 );
-                self.layer -= 1;
+                if !self.error {
+                    self.layer -= 1;
+                }
             }
             if ui.small_button("Merge down").clicked() {
-                self.ui_merge_down(&mut *snap);
+                self.ui_merge_down(snap);
             }
             if ui.small_button("Delete").clicked() {
-                self.ui_delete_layer(&mut *snap);
+                self.ui_delete_layer(snap);
             }
         });
     }
@@ -320,96 +336,74 @@ impl Studio {
         });
     }
     fn save(&mut self, save_as: bool) -> bool {
-        let path = {
-            let shared = self.shared.clone();
-            let s = shared.lock().unwrap();
-            if save_as || s.path.is_none() {
-                #[cfg(test)]
-                if let Some(pick) = self.test_save_as_pick.clone() {
-                    drop(s);
-                    // Test injection: exercise the real save handler with a
-                    // predetermined path instead of opening a native dialog.
-                    let r = {
-                        let mut s = shared.lock().unwrap();
-                        s.save(&pick)
-                    };
-                    let ok = r.is_ok();
-                    self.report(r, "Project saved");
-                    return ok;
-                }
-                let name = format!("{}.dust", s.editor.doc.name);
-                drop(s);
-                rfd::FileDialog::new()
-                    .add_filter("Dust project", &["dust"])
-                    .set_file_name(name)
-                    .save_file()
-            } else {
-                s.path.clone()
-            }
+        let (revision, path, name) = {
+            let session = self.shared.lock().unwrap();
+            (
+                session.editor.revision,
+                session.path.clone(),
+                session.editor.doc.name.clone(),
+            )
         };
-        if let Some(p) = path {
-            let shared = self.shared.clone();
-            let r = {
-                let mut s = shared.lock().unwrap();
-                s.save(&p)
-            };
-            let ok = r.is_ok();
-            self.report(r, "Project saved");
-            ok
+        let path = if save_as || path.is_none() {
+            self.pick_save_path(&name)
         } else {
-            false
-        }
+            path
+        };
+        let Some(path) = path else { return false };
+        self.mutate(revision, "Project saved", |s| s.save(&path));
+        !self.error
     }
-    fn request(&mut self, dirty: bool, p: Pending) {
-        if dirty {
+
+    fn pick_save_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = &self.test_save_as_pick {
+            return Some(path.clone());
+        }
+        rfd::FileDialog::new()
+            .add_filter("Dust project", &["dust"])
+            .set_file_name(format!("{name}.dust"))
+            .save_file()
+    }
+
+    fn pick_project(&self) -> Option<std::path::PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = &self.test_open_pick {
+            return Some(path.clone());
+        }
+        rfd::FileDialog::new()
+            .add_filter("Dust project", &["dust"])
+            .pick_file()
+    }
+
+    fn request(&mut self, snap: &Snap, p: Pending) {
+        if snap.dirty {
             self.pending = Some(p);
         } else {
-            self.perform(p);
+            self.perform(p, snap.rev);
         }
     }
-    fn perform(&mut self, p: Pending) {
+    fn perform(&mut self, p: Pending, revision: u64) {
         match p {
             Pending::New => self.show_new = true,
             Pending::Close => self.allow_close = true,
             Pending::Open => {
-                #[cfg(test)]
-                if let Some(pick) = self.test_open_pick.clone() {
-                    // Test injection: real open handler with a predetermined
-                    // file, no native dialog.
-                    let shared = self.shared.clone();
-                    let r = {
-                        let mut s = shared.lock().unwrap();
-                        s.open(&pick)
-                    };
-                    self.report(r, "Project opened");
-                    self.reset_view();
-                    return;
-                }
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Dust project", &["dust"])
-                    .pick_file()
-                {
-                    let shared = self.shared.clone();
-                    let r = {
-                        let mut s = shared.lock().unwrap();
-                        s.open(&p)
-                    };
-                    self.report(r, "Project opened");
-                    self.reset_view();
+                if let Some(path) = self.pick_project() {
+                    self.mutate(revision, "Project opened", |s| s.open(&path));
+                    if !self.error {
+                        self.reset_view();
+                    }
                 }
             }
             Pending::Import => {
-                if let Some(p) = rfd::FileDialog::new()
+                if let Some(path) = rfd::FileDialog::new()
                     .add_filter("PNG", &["png"])
                     .pick_file()
                 {
-                    let shared = self.shared.clone();
-                    let r = {
-                        let mut s = shared.lock().unwrap();
-                        io::import_png(&p, None).and_then(|d| s.replace(d))
-                    };
-                    self.report(r, "PNG imported");
-                    self.reset_view();
+                    let doc = io::import_png(&path, None);
+                    self.mutate(revision, "PNG imported", |s| s.replace(doc?));
+                    if !self.error {
+                        self.reset_view();
+                    }
                 }
             }
         }
@@ -421,16 +415,19 @@ impl Studio {
         self.clipboard = None;
         self.palette_sel = None;
         self.pan = Vec2::ZERO;
+        self.points.clear();
+        self.playing = false;
+        self.fit_requested = true;
         self.cache.0 = u64::MAX;
         self.thumb_rev = u64::MAX;
     }
-    fn export(&mut self, kind: &str, frame: usize, doc_name: &str) {
+    fn export(&mut self, kind: &str, frame: usize, d: &Document) {
         let ext = match kind {
             "gif" => "gif",
             "palette" => "gpl",
             _ => "png",
         };
-        let name = format!("{doc_name}.{ext}");
+        let name = format!("{}.{ext}", d.name);
         let pick = rfd::FileDialog::new()
             .add_filter(ext, &[ext])
             .set_file_name(name)
@@ -438,10 +435,7 @@ impl Studio {
         if let Some(p) = pick {
             let cols = self.export_columns;
             let pad = self.export_padding;
-            let shared = self.shared.clone();
             let r = {
-                let s = shared.lock().unwrap();
-                let d = &s.editor.doc;
                 match kind {
                     "gif" => io::export_gif(d, &p),
                     "sheet" => io::export_sheet(d, &p, cols, pad).map(|_| ()),
@@ -582,170 +576,49 @@ impl Studio {
             },
         );
     }
-    /// Per-event shortcut dispatch via `consume_key` (not frame-end
-    /// `i.modifiers` + `key_pressed`). `key_pressed`/`num_presses` ignore
-    /// per-event modifiers, so a coalesced modifier release (frame-end
-    /// `modifiers == NONE` with a `Key(Z, pressed, COMMAND)` event still in
-    /// the queue) silently dropped Cmd/Ctrl+Z/C/X/V/S. `consume_key` matches
-    /// each queued `Event::Key.modifiers` with `matches_logically` and
-    /// consumes the event, so desynced frames still dispatch and a consumed
-    /// event can never double-fire a later check in the same frame.
-    /// Most-specific first: Redo (Cmd/Ctrl+Shift+Z, Cmd/Ctrl+Y) before Undo,
-    /// SaveAs (Cmd/Ctrl+Shift+S) before Save, so the broader pattern never
-    /// swallows the narrower one (extra Shift is ignored by the match).
-    /// Unmodified tool/Space/Delete/arrows use `Modifiers::NONE`, which
-    /// requires no Ctrl/Cmd on the event itself, so a Cmd-modified Key event
-    /// can never trigger a tool merely because the frame-end snapshot is
-    /// NONE. Text focus: Save/SaveAs/Open are global (TextEdit binds none
-    /// of them); Undo/Redo/Copy/Cut/Paste and all tools stay gated on
-    /// `!wants_keyboard_input()` so typing never mutates the canvas.
-    fn consume_cmd(ctx: &egui::Context, key: egui::Key) -> bool {
-        ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND, key)
-                || i.consume_key(egui::Modifiers::CTRL, key)
-        })
-    }
-    fn consume_cmd_shift(ctx: &egui::Context, key: egui::Key) -> bool {
-        ctx.input_mut(|i| {
-            i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, key)
-                || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, key)
-        })
-    }
-    fn consume_plain(ctx: &egui::Context, key: egui::Key) -> bool {
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
-    }
-    fn shortcuts(&mut self, ctx: &egui::Context, snap: &mut Snap) {
-        // Global (text-focus independent): SaveAs before Save, then Open.
-        // Each uses per-event consume, so frame-end NONE desync still fires.
-        if Self::consume_cmd_shift(ctx, egui::Key::S) {
-            self.save(true);
-        } else if Self::consume_cmd(ctx, egui::Key::S) {
-            self.save(false);
-        }
-        if Self::consume_cmd(ctx, egui::Key::O) {
-            self.request(snap.dirty, Pending::Open);
-            // Refresh the snapshot: a clean Open replaced the document.
-            *snap = self.snapshot();
-            self.frame = self.frame.min(snap.doc.frames.len() - 1);
-            self.layer = self.layer.min(snap.doc.layers.len() - 1);
-        }
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        // Mutations lock the session only inside the helpers below.
-        enum Act {
-            Undo,
-            Redo,
-            Copy,
-            Paste,
-            Cut,
-            Tool(Tool),
-            Play,
-            Escape,
-            Delete,
-            Next,
-            Prev,
-        }
-        // Gated (no text focus): redo before undo; consumed events cannot
-        // double-fire. Cmd/Ctrl variants both accepted for cross-platform
-        // synthetic delivery (winit sets `command` alongside `ctrl` on
-        // Linux/Windows; macOS sets `command`+`mac_cmd`).
-        let act =
-            if Self::consume_cmd_shift(ctx, egui::Key::Z) || Self::consume_cmd(ctx, egui::Key::Y) {
-                Some(Act::Redo)
-            } else if Self::consume_cmd(ctx, egui::Key::Z) {
-                Some(Act::Undo)
-            } else if Self::consume_cmd(ctx, egui::Key::C) {
-                Some(Act::Copy)
-            } else if Self::consume_cmd(ctx, egui::Key::V) {
-                Some(Act::Paste)
-            } else if Self::consume_cmd(ctx, egui::Key::X) {
-                Some(Act::Cut)
-            } else {
-                let mut found: Option<Act> = None;
-                for (key, t) in [
-                    (egui::Key::B, Tool::Pencil),
-                    (egui::Key::E, Tool::Eraser),
-                    (egui::Key::G, Tool::Fill),
-                    (egui::Key::L, Tool::Line),
-                    (egui::Key::R, Tool::Rect),
-                    (egui::Key::O, Tool::Ellipse),
-                    (egui::Key::M, Tool::Select),
-                    (egui::Key::I, Tool::Pick),
-                ] {
-                    if Self::consume_plain(ctx, key) {
-                        found = Some(Act::Tool(t));
-                        break;
-                    }
-                }
-                if found.is_none() {
-                    if Self::consume_plain(ctx, egui::Key::Space) {
-                        found = Some(Act::Play);
-                    } else if Self::consume_plain(ctx, egui::Key::Escape) {
-                        found = Some(Act::Escape);
-                    } else if Self::consume_plain(ctx, egui::Key::Delete)
-                        || Self::consume_plain(ctx, egui::Key::Backspace)
-                    {
-                        found = Some(Act::Delete);
-                    } else if Self::consume_plain(ctx, egui::Key::ArrowRight) {
-                        found = Some(Act::Next);
-                    } else if Self::consume_plain(ctx, egui::Key::ArrowLeft) {
-                        found = Some(Act::Prev);
-                    }
-                }
-                found
-            };
-        match act {
-            None => {}
-            Some(Act::Undo) => self.ui_undo(&mut *snap),
-            Some(Act::Redo) => self.ui_redo(&mut *snap),
-            Some(Act::Copy) => self.copy(&snap.doc),
-            Some(Act::Paste) => self.paste(snap.rev),
-            Some(Act::Cut) => {
-                self.copy(&snap.doc);
-                if self.clipboard.is_some() {
-                    self.apply_one(
-                        snap.rev,
-                        Command::Clear {
-                            frame: self.frame,
-                            layer: self.layer,
-                            rect: self.selection,
-                        },
-                    );
-                }
-            }
-            Some(Act::Tool(t)) => self.tool = t,
-            Some(Act::Play) => {
-                self.playing = !self.playing;
-                self.last_tick = Instant::now();
-            }
-            Some(Act::Escape) => {
-                self.selection = None;
-                self.points.clear();
-            }
-            Some(Act::Delete) => self.apply_one(
-                snap.rev,
-                Command::Clear {
-                    frame: self.frame,
-                    layer: self.layer,
-                    rect: self.selection,
-                },
-            ),
-            Some(Act::Next) => self.frame = (self.frame + 1) % snap.doc.frames.len(),
-            Some(Act::Prev) => {
-                self.frame = (self.frame + snap.doc.frames.len() - 1) % snap.doc.frames.len()
-            }
+    fn cut(&mut self, snap: &Snap) {
+        self.copy(&snap.doc);
+        if !self.error {
+            self.clear(snap.rev);
         }
     }
+
+    fn clear(&mut self, revision: u64) {
+        self.apply_one(
+            revision,
+            Command::Clear {
+                frame: self.frame,
+                layer: self.layer,
+                rect: self.selection,
+            },
+        );
+    }
+
     fn canvas(&mut self, ui: &mut egui::Ui, snap: &Snap) {
         let d = &snap.doc;
         let available = ui.available_size();
         let (response, painter) = ui.allocate_painter(available, Sense::click_and_drag());
+        if self.fit_requested {
+            let room = (available - Vec2::splat(32.0)).max(Vec2::splat(1.0));
+            let fit = (room.x / d.width as f32).min(room.y / d.height as f32);
+            self.zoom = if fit >= 1.0 {
+                fit.floor().min(64.0)
+            } else {
+                fit
+            };
+            self.pan = Vec2::ZERO;
+            self.fit_requested = false;
+        }
         if response.hovered() {
             ui.input(|i| {
                 let delta = i.smooth_scroll_delta.y;
                 if delta != 0.0 {
-                    self.zoom = (self.zoom * (delta * 0.003).exp()).clamp(1.0, 64.0);
+                    let next = (self.zoom * (delta * 0.003).exp()).clamp(1.0 / 64.0, 64.0);
+                    if let Some(pointer) = i.pointer.hover_pos() {
+                        let anchor = pointer - response.rect.center();
+                        self.pan = anchor - (anchor - self.pan) * (next / self.zoom);
+                    }
+                    self.zoom = next;
                 }
                 if i.pointer.middle_down() {
                     self.pan += i.pointer.delta();
@@ -803,9 +676,10 @@ impl Studio {
             let p = press_px.unwrap();
             self.gesture_revision = snap.rev;
             if self.tool == Tool::Pick {
-                if let Ok(pixels) = d.composite(self.frame) {
-                    self.color = pixels[(p[1] as u32 * d.width + p[0] as u32) as usize];
-                }
+                self.color = d.composite_pixel(
+                    &d.frames[self.frame],
+                    (p[1] as u32 * d.width + p[0] as u32) as usize,
+                );
             } else if self.tool == Tool::Fill {
                 self.apply_one(
                     snap.rev,
@@ -996,20 +870,37 @@ impl Studio {
             Color32::from_rgb(130, 137, 155),
         );
     }
-    /// Filmstrip cell: cached full composite per (revision, frame); large cels
-    /// render as a placeholder so repaint cost stays bounded.
-    fn thumb(&mut self, snap: &Snap, i: usize) -> Option<Vec<Color>> {
+    /// Sample only the displayed pixels, including for large sprites.
+    fn thumbnail(&mut self, ctx: &egui::Context, snap: &Snap, index: usize) -> egui::TextureId {
         if snap.rev != self.thumb_rev {
             self.thumbs.clear();
             self.thumb_rev = snap.rev;
         }
-        if (snap.doc.width as u64) * (snap.doc.height as u64) > THUMB_PIXELS as u64 {
-            return None;
-        }
-        if let std::collections::hash_map::Entry::Vacant(slot) = self.thumbs.entry(i) {
-            slot.insert(snap.doc.composite(i).ok()?);
-        }
-        self.thumbs.get(&i).cloned()
+        self.thumbs
+            .entry(index)
+            .or_insert_with(|| {
+                let doc = &snap.doc;
+                let longest = doc.width.max(doc.height);
+                let side = longest.min(40);
+                let w = (doc.width * side / longest).max(1);
+                let h = (doc.height * side / longest).max(1);
+                let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+                for y in 0..h {
+                    for x in 0..w {
+                        let sx = (2 * x + 1) * doc.width / (2 * w);
+                        let sy = (2 * y + 1) * doc.height / (2 * h);
+                        bytes.extend(
+                            doc.composite_pixel(&doc.frames[index], (sy * doc.width + sx) as usize),
+                        );
+                    }
+                }
+                ctx.load_texture(
+                    format!("frame-{index}"),
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &bytes),
+                    egui::TextureOptions::NEAREST,
+                )
+            })
+            .id()
     }
 }
 
@@ -1033,7 +924,10 @@ impl eframe::App for Studio {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Pending::Close);
         }
-        self.shortcuts(ctx, &mut snap);
+        if self.pending.is_none() && !self.show_new {
+            self.shortcuts(ctx, &mut snap);
+        }
+        self.palette_sel = self.palette_sel.filter(|&i| i < snap.doc.palette.len());
         if self.playing {
             let delay = Duration::from_millis(snap.doc.frames[self.frame].duration_ms as u64);
             if self.last_tick.elapsed() >= delay {
@@ -1058,15 +952,15 @@ impl eframe::App for Studio {
                     ui.add_space(18.0);
                     ui.menu_button("File", |ui| {
                         if ui.button("New project").clicked() {
-                            self.request(snap.dirty, Pending::New);
+                            self.request(&snap, Pending::New);
                             ui.close();
                         }
                         if ui.button("Open project...").clicked() {
-                            self.request(snap.dirty, Pending::Open);
+                            self.request(&snap, Pending::Open);
                             ui.close();
                         }
                         if ui.button("Import PNG...").clicked() {
-                            self.request(snap.dirty, Pending::Import);
+                            self.request(&snap, Pending::Import);
                             ui.close();
                         }
                         if ui.button("Save    CmdS / Ctrl+S").clicked() {
@@ -1078,10 +972,16 @@ impl eframe::App for Studio {
                             ui.close();
                         }
                     });
-                    if ui.button("Undo").clicked() {
+                    if ui
+                        .add_enabled(snap.can_undo, egui::Button::new("Undo"))
+                        .clicked()
+                    {
                         self.ui_undo(&mut snap);
                     }
-                    if ui.button("Redo").clicked() {
+                    if ui
+                        .add_enabled(snap.can_redo, egui::Button::new("Redo"))
+                        .clicked()
+                    {
                         self.ui_redo(&mut snap);
                     }
                     ui.separator();
@@ -1094,9 +994,19 @@ impl eframe::App for Studio {
                         .strong(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Export").clicked() {
-                            self.export("sheet", self.frame, &snap.doc.name);
-                        }
+                        ui.menu_button("Export", |ui| {
+                            for (label, kind) in [
+                                ("Current frame PNG", "png"),
+                                ("Sprite sheet + JSON", "sheet"),
+                                ("Animated GIF", "gif"),
+                                ("Palette GPL", "palette"),
+                            ] {
+                                if ui.button(label).clicked() {
+                                    ui.close();
+                                    self.export(kind, self.frame, &snap.doc);
+                                }
+                            }
+                        });
                         if ui
                             .selectable_label(self.show_console, "{ } Commands")
                             .clicked()
@@ -1137,7 +1047,7 @@ impl eframe::App for Studio {
                     ui.label(egui::RichText::new("ANIMATION").strong().color(ACCENT));
                     ui.separator();
                     if ui
-                        .button(if self.playing { "Pause ||" } else { "Play >" })
+                        .button(if self.playing { "Pause" } else { "Play" })
                         .clicked()
                     {
                         self.playing = !self.playing;
@@ -1163,7 +1073,9 @@ impl eframe::App for Studio {
                                 to: from - 1,
                             },
                         );
-                        self.frame -= 1;
+                        if !self.error {
+                            self.frame -= 1;
+                        }
                     }
                     if ui.button("Move >").clicked() && self.frame + 1 < snap.doc.frames.len() {
                         let from = self.frame;
@@ -1174,7 +1086,9 @@ impl eframe::App for Studio {
                                 to: from + 1,
                             },
                         );
-                        self.frame += 1;
+                        if !self.error {
+                            self.frame += 1;
+                        }
                     }
                     ui.checkbox(&mut self.onion, "Onion skin");
                     let mut duration = snap.doc.frames[self.frame].duration_ms;
@@ -1201,6 +1115,9 @@ impl eframe::App for Studio {
                         for i in 0..snap.doc.frames.len() {
                             let (rect, response) =
                                 ui.allocate_exact_size(Vec2::new(70.0, 65.0), Sense::click());
+                            if !ui.is_rect_visible(rect) {
+                                continue;
+                            }
                             ui.painter().rect_filled(
                                 rect,
                                 5.0,
@@ -1225,30 +1142,18 @@ impl eframe::App for Studio {
                             );
                             let d = &snap.doc;
                             let zoom = (40.0 / d.width.max(d.height) as f32).min(3.0);
-                            if let Some(pixels) = self.thumb(&snap, i) {
-                                for y in 0..d.height {
-                                    for x in 0..d.width {
-                                        let c = pixels[(y * d.width + x) as usize];
-                                        if c[3] > 0 {
-                                            ui.painter().rect_filled(
-                                                Rect::from_min_size(
-                                                    rect.center_top()
-                                                        + Vec2::new(
-                                                            -(d.width as f32) * zoom / 2.0
-                                                                + x as f32 * zoom,
-                                                            5.0 + y as f32 * zoom,
-                                                        ),
-                                                    Vec2::splat(zoom),
-                                                ),
-                                                0.0,
-                                                Color32::from_rgba_unmultiplied(
-                                                    c[0], c[1], c[2], c[3],
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
+                            let size = Vec2::new(d.width as f32, d.height as f32) * zoom;
+                            let preview = Rect::from_center_size(
+                                rect.center_top() + Vec2::new(0.0, 24.0),
+                                size,
+                            );
+                            let texture = self.thumbnail(ui.ctx(), &snap, i);
+                            ui.painter().image(
+                                texture,
+                                preview,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
                             ui.painter().text(
                                 rect.center_bottom() - Vec2::new(0.0, 5.0),
                                 egui::Align2::CENTER_BOTTOM,
@@ -1280,52 +1185,54 @@ impl eframe::App for Studio {
         egui::SidePanel::left("tools")
             .exact_width(154.0)
             .show(ctx, |ui| {
-                ui.add_space(14.0);
-                ui.label(egui::RichText::new("TOOLBOX").small().color(Color32::GRAY));
-                ui.add_space(9.0);
-                for t in [
-                    Tool::Pencil,
-                    Tool::Eraser,
-                    Tool::Fill,
-                    Tool::Line,
-                    Tool::Rect,
-                    Tool::Ellipse,
-                    Tool::Select,
-                    Tool::Pick,
-                ] {
-                    if ui
-                        .add_sized(
-                            [132.0, 31.0],
-                            egui::Button::new(t.label()).selected(t == self.tool),
-                        )
-                        .clicked()
-                    {
-                        self.tool = t;
-                    }
-                }
-                ui.add_space(12.0);
-                ui.separator();
-                self.brush_row(ui);
-                ui.checkbox(&mut self.filled, "Filled shapes");
-                ui.add_space(8.0);
-                ui.label("Symmetry");
-                ui.checkbox(&mut self.mirror_x, "Horizontal");
-                ui.checkbox(&mut self.mirror_y, "Vertical");
-                ui.separator();
-                ui.checkbox(&mut self.grid, "Pixel grid");
-                if ui.button("Fit canvas").clicked() {
-                    self.zoom = ((ctx.available_rect().width() - 450.0) / snap.doc.width as f32)
-                        .min((ctx.available_rect().height() - 100.0) / snap.doc.height as f32)
-                        .floor()
-                        .clamp(1.0, 32.0);
-                    self.pan = Vec2::ZERO;
-                }
-                ui.add_space(10.0);
-                ui.label(
-                    egui::RichText::new("Scroll to zoom\nMiddle drag to pan\nSpace to play")
-                        .small()
-                        .color(Color32::GRAY),
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("tool-scroll")
+                    .show(ui, |ui| {
+                        ui.add_space(14.0);
+                        ui.label(egui::RichText::new("TOOLBOX").small().color(Color32::GRAY));
+                        ui.add_space(9.0);
+                        for t in [
+                            Tool::Pencil,
+                            Tool::Eraser,
+                            Tool::Fill,
+                            Tool::Line,
+                            Tool::Rect,
+                            Tool::Ellipse,
+                            Tool::Select,
+                            Tool::Pick,
+                        ] {
+                            if ui
+                                .add_sized(
+                                    [132.0, 31.0],
+                                    egui::Button::new(t.label()).selected(t == self.tool),
+                                )
+                                .clicked()
+                            {
+                                self.tool = t;
+                            }
+                        }
+                        ui.add_space(12.0);
+                        ui.separator();
+                        self.brush_row(ui);
+                        ui.checkbox(&mut self.filled, "Filled shapes");
+                        ui.add_space(8.0);
+                        ui.label("Symmetry");
+                        ui.checkbox(&mut self.mirror_x, "Horizontal");
+                        ui.checkbox(&mut self.mirror_y, "Vertical");
+                        ui.separator();
+                        ui.checkbox(&mut self.grid, "Pixel grid");
+                        if ui.button("Fit canvas").clicked() {
+                            self.fit_requested = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Scroll to zoom\nMiddle drag to pan\nSpace to play",
+                            )
+                            .small()
+                            .color(Color32::GRAY),
+                        );
+                    })
             });
         egui::SidePanel::right("inspector")
             .exact_width(250.0)
@@ -1379,19 +1286,32 @@ impl eframe::App for Studio {
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if ui.small_button("+ Swatch").clicked() {
+                        if ui
+                            .add_enabled(palette.len() < 256, egui::Button::new("+ Swatch").small())
+                            .clicked()
+                        {
                             let mut colors = palette.clone();
                             colors.push(self.color);
                             self.apply_one(snap.rev, Command::SetPalette { colors });
                         }
-                        if ui.small_button("Set").clicked()
+                        if ui
+                            .add_enabled(
+                                self.palette_sel.is_some(),
+                                egui::Button::new("Set").small(),
+                            )
+                            .clicked()
                             && let Some(i) = self.palette_sel
                         {
                             let mut colors = palette.clone();
                             colors[i] = self.color;
                             self.apply_one(snap.rev, Command::SetPalette { colors });
                         }
-                        if ui.small_button("Delete").clicked()
+                        if ui
+                            .add_enabled(
+                                palette.len() > 1 && self.palette_sel.is_some(),
+                                egui::Button::new("Delete").small(),
+                            )
+                            .clicked()
                             && let Some(i) = self.palette_sel
                         {
                             let mut colors = palette.clone();
@@ -1401,7 +1321,12 @@ impl eframe::App for Studio {
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.small_button("Replace in art").clicked()
+                        if ui
+                            .add_enabled(
+                                self.palette_sel.is_some(),
+                                egui::Button::new("Replace in art").small(),
+                            )
+                            .clicked()
                             && let Some(i) = self.palette_sel
                         {
                             let from = palette[i];
@@ -1444,7 +1369,7 @@ impl eframe::App for Studio {
                             }
                         }
                         if ui.small_button("Export GPL").clicked() {
-                            self.export("palette", self.frame, &snap.doc.name);
+                            self.export("palette", self.frame, &snap.doc);
                         }
                     });
                     ui.add_space(14.0);
@@ -1544,17 +1469,7 @@ impl eframe::App for Studio {
                             self.copy(&snap.doc);
                         }
                         if ui.small_button("Cut").clicked() {
-                            self.copy(&snap.doc);
-                            if self.clipboard.is_some() {
-                                self.apply_one(
-                                    snap.rev,
-                                    Command::Clear {
-                                        frame: self.frame,
-                                        layer: self.layer,
-                                        rect: self.selection,
-                                    },
-                                );
-                            }
+                            self.cut(&snap);
                         }
                         if ui.small_button("Paste").clicked() {
                             self.paste(snap.rev);
@@ -1603,7 +1518,9 @@ impl eframe::App for Studio {
                                         cut: true,
                                     },
                                 );
-                                self.selection = Some(Region { x: r.x - 1, ..r });
+                                if !self.error {
+                                    self.selection = Some(Region { x: r.x - 1, ..r });
+                                }
                             }
                             if ui.small_button(">").clicked() {
                                 self.apply_one(
@@ -1617,7 +1534,9 @@ impl eframe::App for Studio {
                                         cut: true,
                                     },
                                 );
-                                self.selection = Some(Region { x: r.x + 1, ..r });
+                                if !self.error {
+                                    self.selection = Some(Region { x: r.x + 1, ..r });
+                                }
                             }
                             if ui.small_button("Deselect").clicked() {
                                 self.selection = None;
@@ -1690,13 +1609,13 @@ impl eframe::App for Studio {
                                 .prefix("Padding "),
                         );
                         if ui.button("Sprite sheet + JSON").clicked() {
-                            self.export("sheet", self.frame, &snap.doc.name);
+                            self.export("sheet", self.frame, &snap.doc);
                         }
                         if ui.button("Current frame PNG").clicked() {
-                            self.export("png", self.frame, &snap.doc.name);
+                            self.export("png", self.frame, &snap.doc);
                         }
                         if ui.button("Animated GIF").clicked() {
-                            self.export("gif", self.frame, &snap.doc.name);
+                            self.export("gif", self.frame, &snap.doc);
                         }
                     });
                 });
@@ -1752,50 +1671,50 @@ impl eframe::App for Studio {
                 });
         }
         if self.show_new {
-            egui::Window::new("New project")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut self.new_name);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut self.new_size[0]).range(1..=4096));
-                        ui.label("x");
-                        ui.add(egui::DragValue::new(&mut self.new_size[1]).range(1..=4096));
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button("Create").clicked() {
-                            let name = self.new_name.clone();
-                            let size = self.new_size;
-                            self.mutate(snap.rev, "Created project", |s| {
-                                Document::new(name.clone(), size[0], size[1])
-                                    .and_then(|d| s.replace(d))
-                            });
+            egui::Modal::new("new-project".into()).show(ctx, |ui| {
+                ui.heading("New project");
+                ui.label("Project name");
+                ui.text_edit_singleline(&mut self.new_name);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut self.new_size[0]).range(1..=4096));
+                    ui.label("x");
+                    ui.add(egui::DragValue::new(&mut self.new_size[1]).range(1..=4096));
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Create").clicked() {
+                        let name = self.new_name.clone();
+                        let size = self.new_size;
+                        self.mutate(snap.rev, "Created project", |s| {
+                            Document::new(name, size[0], size[1]).and_then(|d| s.replace(d))
+                        });
+                        if !self.error {
                             self.show_new = false;
                             self.reset_view();
                         }
-                        if ui.button("Cancel").clicked() {
-                            self.show_new = false;
-                        }
-                    });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.show_new = false;
+                    }
                 });
+            });
         }
         let mut action = None;
         if self.pending.is_some() {
-            egui::Window::new("Save your changes?")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label("This project has unsaved edits.");
-                    ui.horizontal(|ui| {
-                        if ui.button("Save and continue").clicked() && self.save(false) {
-                            action = self.pending.take();
-                        }
-                        if ui.button("Discard and continue").clicked() {
-                            action = self.pending.take();
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.pending = None;
-                        }
-                    });
+            egui::Modal::new("unsaved-changes".into()).show(ctx, |ui| {
+                ui.heading("Save your changes?");
+                ui.label(format!("{} has unsaved edits.", snap.doc.name));
+                ui.horizontal(|ui| {
+                    if ui.button("Save and continue").clicked() && self.save(false) {
+                        action = self.pending.take();
+                    }
+                    if ui.button("Discard and continue").clicked() {
+                        action = self.pending.take();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.pending = None;
+                    }
                 });
+            });
         }
         if self.show_help {
             egui::Window::new("Welcome to Dust").open(&mut self.show_help).show(ctx, |ui| {
@@ -1806,7 +1725,7 @@ impl eframe::App for Studio {
             });
         }
         if let Some(p) = action {
-            self.perform(p);
+            self.perform(p, snap.rev);
         }
         if self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1989,7 +1908,7 @@ mod tests {
             )
             .unwrap();
         assert!(studio.snapshot().dirty);
-        studio.request(true, Pending::Close);
+        studio.request(&studio.snapshot(), Pending::Close);
         assert!(!studio.allow_close);
         assert!(matches!(studio.pending, Some(Pending::Close)));
         // Cancel branch: pending cleared, still not allowed to close.
@@ -2004,7 +1923,7 @@ mod tests {
         let clean_path = dir.path().join("clean.dust");
         studio.shared.lock().unwrap().save(&clean_path).unwrap();
         assert!(!studio.snapshot().dirty);
-        studio.request(false, Pending::Close);
+        studio.request(&studio.snapshot(), Pending::Close);
         assert!(studio.allow_close);
         assert!(studio.pending.is_none());
     }
@@ -2016,7 +1935,7 @@ mod tests {
         // Discard branch: take pending and perform it.
         let action = studio.pending.take();
         if let Some(p) = action {
-            studio.perform(p);
+            studio.perform(p, studio.snapshot().rev);
         }
         assert!(studio.allow_close);
         assert!(studio.pending.is_none());
@@ -2590,6 +2509,52 @@ mod input_tests {
             |ctx| studio.shortcuts(ctx, &mut snap),
         );
         assert!(save_as2.exists());
+    }
+
+    #[test]
+    fn native_clipboard_events_apply_once_when_press_and_release_arrive_separately() {
+        let (mut studio, _dir, _path) = dirty_harness();
+        let ctx = egui::Context::default();
+        let dispatch = |studio: &mut Studio, events: Vec<egui::Event>| {
+            let mut snap = studio.snapshot();
+            let _ = ctx.run(
+                frame(screen(960.0, 650.0), egui::Modifiers::NONE, events),
+                |ctx| studio.shortcuts(ctx, &mut snap),
+            );
+        };
+        dispatch(&mut studio, vec![egui::Event::Cut]);
+        assert_eq!(pixel_at(&studio, 1, 1), [0; 4]);
+        dispatch(&mut studio, vec![egui::Event::Paste("system text".into())]);
+        assert_eq!(pixel_at(&studio, 1, 1), [1, 1, 1, 255]);
+        let before = studio.snapshot().rev;
+        dispatch(
+            &mut studio,
+            vec![egui::Event::Cut, egui::Event::Paste("text".into())],
+        );
+        assert_eq!(studio.snapshot().rev, before + 2);
+        assert_eq!(pixel_at(&studio, 1, 1), [1, 1, 1, 255]);
+        let rev = studio.snapshot().rev;
+        let mut release = key(egui::Key::V, CMD);
+        if let egui::Event::Key { pressed, .. } = &mut release {
+            *pressed = false;
+        }
+        dispatch(&mut studio, vec![release.clone()]);
+        assert_eq!(studio.snapshot().rev, rev);
+        dispatch(&mut studio, vec![egui::Event::Copy]);
+        dispatch(&mut studio, vec![release]);
+        assert_eq!(studio.snapshot().rev, rev + 1);
+    }
+
+    #[test]
+    fn fit_and_thumbnail_cover_large_rectangular_canvas() {
+        let (mut studio, _dir) = super::tests::harness(2048, 128);
+        let ctx = egui::Context::default();
+        let snap = studio.snapshot();
+        studio.fit_requested = true;
+        layout_canvas(&mut studio, &ctx, screen(960.0, 650.0), &snap);
+        assert!(studio.zoom < 1.0 && studio.last_canvas_rect.width() <= 960.0);
+        studio.thumbnail(&ctx, &snap, 0);
+        assert_eq!(studio.thumbs[&0].size(), [40, 2]);
     }
 
     #[test]

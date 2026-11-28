@@ -241,7 +241,7 @@ pub fn default_palette() -> Vec<Color> {
     })
     .collect()
 }
-fn dimensions(w: u32, h: u32, layers: usize, frames: usize) -> Result<()> {
+pub(crate) fn dimensions(w: u32, h: u32, layers: usize, frames: usize) -> Result<()> {
     ensure!(
         w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE,
         "canvas sides must be 1..={MAX_SIDE}"
@@ -325,6 +325,16 @@ impl Document {
             ensure!(names.insert(&t.name), "duplicate tag name");
         }
         Ok(())
+    }
+    /// Sample one flattened pixel without allocating an entire canvas.
+    pub(crate) fn composite_pixel(&self, frame: &Frame, index: usize) -> Color {
+        self.layers
+            .iter()
+            .zip(&frame.cels)
+            .filter(|(layer, _)| layer.visible)
+            .fold([0; 4], |dst, (layer, cel)| {
+                over(dst, cel[index], layer.opacity)
+            })
     }
     pub fn composite(&self, frame: usize) -> Result<Vec<Color>> {
         let f = self
@@ -903,6 +913,7 @@ fn line(a: [i32; 2], b: [i32; 2], paint: &mut impl FnMut(i32, i32)) {
 pub struct Editor {
     pub doc: Document,
     pub revision: u64,
+    pub(crate) content_revision: u64,
     undo: VecDeque<Snapshot>,
     redo: Vec<Snapshot>,
     undo_bytes: usize,
@@ -913,6 +924,7 @@ pub struct Editor {
 /// retention accounting tracks what is actually retained — not the size of
 /// whatever document happens to be current.
 struct Snapshot {
+    content_revision: u64,
     doc: Document,
     bytes: usize,
 }
@@ -934,6 +946,7 @@ impl Editor {
         Ok(Self {
             doc,
             revision: 0,
+            content_revision: 0,
             undo: VecDeque::new(),
             redo: vec![],
             undo_bytes: 0,
@@ -947,6 +960,7 @@ impl Editor {
         Self {
             doc,
             revision: 0,
+            content_revision: 0,
             undo: VecDeque::new(),
             redo: vec![],
             undo_bytes: 0,
@@ -980,6 +994,7 @@ impl Editor {
         let bytes = snapshot_bytes(&self.doc);
         self.undo_bytes += bytes;
         self.undo.push_back(Snapshot {
+            content_revision: self.content_revision,
             doc: std::mem::replace(&mut self.doc, doc),
             bytes,
         });
@@ -988,6 +1003,7 @@ impl Editor {
         }
         self.enforce_budget(1, 0);
         self.revision += 1;
+        self.content_revision = self.revision;
         self.last_action = label;
     }
     /// Drop retained snapshots while the combined undo + redo total exceeds
@@ -1036,6 +1052,7 @@ impl Editor {
         let bytes = snapshot_bytes(&self.doc);
         self.redo_bytes += bytes;
         self.redo.push(Snapshot {
+            content_revision: std::mem::replace(&mut self.content_revision, snap.content_revision),
             doc: std::mem::replace(&mut self.doc, snap.doc),
             bytes,
         });
@@ -1052,6 +1069,7 @@ impl Editor {
         let bytes = snapshot_bytes(&self.doc);
         self.undo_bytes += bytes;
         self.undo.push_back(Snapshot {
+            content_revision: std::mem::replace(&mut self.content_revision, snap.content_revision),
             doc: std::mem::replace(&mut self.doc, snap.doc),
             bytes,
         });
@@ -1059,6 +1077,12 @@ impl Editor {
         self.revision += 1;
         self.last_action = "Redo".into();
         Ok(())
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({"name":self.doc.name,"width":self.doc.width,"height":self.doc.height,"revision":self.revision,"layers":self.doc.layers,"frames":self.doc.frames.iter().enumerate().map(|(i,f)|serde_json::json!({"index":i,"duration_ms":f.duration_ms})).collect::<Vec<_>>(),"palette":self.doc.palette,"tags":self.doc.tags,"undo":self.undo.len(),"redo":self.redo.len(),"undo_bytes":self.undo_bytes,"redo_bytes":self.redo_bytes,"last_action":self.last_action})
