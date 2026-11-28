@@ -1,6 +1,12 @@
 # Dust validation
 
-## November 27, 2026
+## Studio redesign · November 27, 2026
+
+The signed macOS release opened Afterglow from the File menu in a blank studio. The live document reported a 96 × 64 sprite, four layers and six frames. Toggling the lighthouse eye changed its visibility through MCP. Selecting a swatch and painting changed the target pixel to the exact selected RGBA value. Adding a frame and using the header Undo restored the six-frame timeline. The Select tool opened the Selection inspector and Export settings opened the Project inspector. The native save dialog exported a six-frame GIF at 160 ms per frame. The edited project saved and the window closed cleanly. The native GPL picker also imported a two-color palette, verified against both expected RGBA values.
+
+The macOS GUI-enabled suite passed 113 tests. The headless suite passed 85. Regression coverage includes opening the example over an edited document, immediate access to its new layer stack, fitting the workspace at 960 × 650 and 1440 × 900, and preserving manual zoom after a resize.
+
+## Earlier November 27 validation
 
 | Target | Result |
 | --- | --- |

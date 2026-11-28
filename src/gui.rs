@@ -1,4 +1,10 @@
+mod inspector;
 mod shortcuts;
+mod style;
+mod timeline;
+mod workspace;
+use inspector::InspectorTab;
+use style::ACCENT;
 
 use crate::{
     engine::{Color, Command, Document, Editor, Region, Transform},
@@ -11,7 +17,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const ACCENT: Color32 = Color32::from_rgb(131, 201, 154);
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Pencil,
@@ -24,23 +29,27 @@ enum Tool {
     Pick,
 }
 impl Tool {
-    fn label(self) -> &'static str {
+    fn info(self) -> (&'static str, &'static str) {
         match self {
-            Self::Pencil => "Pencil       B",
-            Self::Eraser => "Eraser       E",
-            Self::Fill => "Fill             G",
-            Self::Line => "Line            L",
-            Self::Rect => "Rectangle  R",
-            Self::Ellipse => "Ellipse        O",
-            Self::Select => "Select        M",
-            Self::Pick => "Pick color    I",
+            Self::Pencil => ("Pencil", "B"),
+            Self::Eraser => ("Eraser", "E"),
+            Self::Fill => ("Fill", "G"),
+            Self::Line => ("Line", "L"),
+            Self::Rect => ("Rectangle", "R"),
+            Self::Ellipse => ("Ellipse", "O"),
+            Self::Select => ("Select", "M"),
+            Self::Pick => ("Picker", "I"),
         }
+    }
+    fn uses_brush(self) -> bool {
+        matches!(self, Self::Pencil | Self::Eraser | Self::Line)
     }
 }
 enum Pending {
     New,
     Open,
     Import,
+    Example,
     Close,
 }
 /// Immutable pixel snapshot: copying never aliases live cels, so pasting to a
@@ -69,6 +78,10 @@ pub struct Studio {
     frame: usize,
     layer: usize,
     tool: Tool,
+    tab: InspectorTab,
+    timeline_frame: Option<usize>,
+    resize_source: [u32; 2],
+    resize_size: [u32; 2],
     color: [u8; 4],
     brush: u32,
     filled: bool,
@@ -79,7 +92,7 @@ pub struct Studio {
     playing: bool,
     last_tick: Instant,
     zoom: f32,
-    fit_requested: bool,
+    fit_view: bool,
     paste_dispatched: bool,
     pan: Vec2,
     last_canvas_rect: Rect,
@@ -101,6 +114,7 @@ pub struct Studio {
     show_new: bool,
     pending: Option<Pending>,
     allow_close: bool,
+    open_export_settings: bool,
     export_columns: usize,
     export_padding: u32,
     rename_layer: String,
@@ -125,6 +139,10 @@ impl Studio {
             frame: 0,
             layer: 0,
             tool: Tool::Pencil,
+            tab: InspectorTab::Paint,
+            timeline_frame: None,
+            resize_source: [0; 2],
+            resize_size: [0; 2],
             color: [244, 215, 128, 255],
             brush: 1,
             filled: true,
@@ -135,7 +153,7 @@ impl Studio {
             playing: false,
             last_tick: Instant::now(),
             zoom: 12.0,
-            fit_requested: false,
+            fit_view: true,
             paste_dispatched: false,
             pan: Vec2::ZERO,
             last_canvas_rect: Rect::ZERO,
@@ -159,6 +177,7 @@ impl Studio {
             show_new: false,
             pending: None,
             allow_close: false,
+            open_export_settings: false,
             export_columns: 4,
             export_padding: 0,
             rename_layer: String::new(),
@@ -285,54 +304,52 @@ impl Studio {
         self.mutate(rev, "Redone", |s| s.editor.redo());
         self.resync(snap);
     }
-    /// Layer reorder row. Uses wrapping layout: the four buttons overflow
-    /// the 250px inspector in one row and `Delete` clipped offscreen.
     fn layer_ops_row(&mut self, ui: &mut egui::Ui, snap: &mut Snap) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.small_button("Up").clicked() && self.layer + 1 < snap.doc.layers.len() {
-                let cur = self.layer;
-                let rev = snap.rev;
-                self.apply_one(
-                    rev,
-                    Command::MoveLayer {
-                        layer: cur,
-                        to: cur + 1,
-                    },
-                );
-                if !self.error {
-                    self.layer += 1;
+        ui.menu_button("Layer actions", |ui| {
+            let cur = self.layer;
+            let count = snap.doc.layers.len();
+            for (name, dest) in [
+                ("Move up", (cur + 1 < count).then_some(cur + 1)),
+                ("Move down", cur.checked_sub(1)),
+            ] {
+                if ui
+                    .add_enabled(dest.is_some(), egui::Button::new(name))
+                    .clicked()
+                    && let Some(to) = dest
+                {
+                    self.apply_one(snap.rev, Command::MoveLayer { layer: cur, to });
+                    if !self.error {
+                        self.layer = to;
+                        self.resync(snap);
+                    }
+                    ui.close();
                 }
             }
-            if ui.small_button("Down").clicked() && self.layer > 0 {
-                let cur = self.layer;
-                let rev = snap.rev;
-                self.apply_one(
-                    rev,
-                    Command::MoveLayer {
-                        layer: cur,
-                        to: cur - 1,
-                    },
-                );
-                if !self.error {
-                    self.layer -= 1;
-                }
-            }
-            if ui.small_button("Merge down").clicked() {
+            if ui
+                .add_enabled(cur > 0, egui::Button::new("Merge down"))
+                .clicked()
+            {
                 self.ui_merge_down(snap);
+                ui.close();
             }
-            if ui.small_button("Delete").clicked() {
+            if ui
+                .add_enabled(count > 1, egui::Button::new("Delete layer"))
+                .clicked()
+            {
                 self.ui_delete_layer(snap);
+                ui.close();
             }
         });
     }
-    /// Brush size row. The default slider rail enforces a 148px minimum
-    /// that overflows the 154px toolbox (138px usable) and clips its value
-    /// text, so the rail is narrowed inside a style scope.
     fn brush_row(&mut self, ui: &mut egui::Ui) {
-        ui.label("Brush size");
-        ui.scope(|ui| {
-            ui.spacing_mut().slider_width = 60.0;
-            ui.add_sized([132.0, 18.0], egui::Slider::new(&mut self.brush, 1..=32));
+        ui.horizontal(|ui| {
+            ui.label("Size");
+            ui.add(
+                egui::DragValue::new(&mut self.brush)
+                    .range(1..=32)
+                    .suffix(" px"),
+            )
+            .on_hover_text("Drag or click to enter brush size");
         });
     }
     fn save(&mut self, save_as: bool) -> bool {
@@ -375,11 +392,12 @@ impl Studio {
             .pick_file()
     }
 
-    fn request(&mut self, snap: &Snap, p: Pending) {
+    fn request(&mut self, snap: &mut Snap, p: Pending) {
         if snap.dirty {
             self.pending = Some(p);
         } else {
             self.perform(p, snap.rev);
+            *snap = self.snapshot();
         }
     }
     fn perform(&mut self, p: Pending, revision: u64) {
@@ -392,6 +410,19 @@ impl Studio {
                     if !self.error {
                         self.reset_view();
                     }
+                }
+            }
+            Pending::Example => {
+                self.mutate(revision, "Opened Afterglow", |s| {
+                    let args = serde_json::from_str(include_str!("../examples/afterglow.json"))?;
+                    s.replace(crate::asset::build_compose(&args)?.doc)?;
+                    s.saved_revision = Some(s.editor.content_revision);
+                    Ok(())
+                });
+                if !self.error {
+                    self.reset_view();
+                    self.layer = 2;
+                    self.tab = InspectorTab::Paint;
                 }
             }
             Pending::Import => {
@@ -411,13 +442,15 @@ impl Studio {
     fn reset_view(&mut self) {
         self.frame = 0;
         self.layer = 0;
+        self.rename_layer.clear();
+        self.resize_source = [0; 2];
         self.selection = None;
         self.clipboard = None;
         self.palette_sel = None;
         self.pan = Vec2::ZERO;
         self.points.clear();
         self.playing = false;
-        self.fit_requested = true;
+        self.fit_view = true;
         self.cache.0 = u64::MAX;
         self.thumb_rev = u64::MAX;
     }
@@ -598,8 +631,8 @@ impl Studio {
         let d = &snap.doc;
         let available = ui.available_size();
         let (response, painter) = ui.allocate_painter(available, Sense::click_and_drag());
-        if self.fit_requested {
-            let room = (available - Vec2::splat(32.0)).max(Vec2::splat(1.0));
+        if self.fit_view {
+            let room = (available - Vec2::splat(64.0)).max(Vec2::splat(1.0));
             let fit = (room.x / d.width as f32).min(room.y / d.height as f32);
             self.zoom = if fit >= 1.0 {
                 fit.floor().min(64.0)
@@ -607,12 +640,12 @@ impl Studio {
                 fit
             };
             self.pan = Vec2::ZERO;
-            self.fit_requested = false;
         }
         if response.hovered() {
             ui.input(|i| {
                 let delta = i.smooth_scroll_delta.y;
                 if delta != 0.0 {
+                    self.fit_view = false;
                     let next = (self.zoom * (delta * 0.003).exp()).clamp(1.0 / 64.0, 64.0);
                     if let Some(pointer) = i.pointer.hover_pos() {
                         let anchor = pointer - response.rect.center();
@@ -620,7 +653,8 @@ impl Studio {
                     }
                     self.zoom = next;
                 }
-                if i.pointer.middle_down() {
+                if i.pointer.middle_down() && i.pointer.delta() != Vec2::ZERO {
+                    self.fit_view = false;
                     self.pan += i.pointer.delta();
                 }
             });
@@ -732,26 +766,35 @@ impl Studio {
         }
         // Bound checkerboard geometry to the visible canvas, including at extreme zoom/pan.
         let clipped = canvas.intersect(response.rect);
-        let checker = (self.zoom * 4.0).max(8.0);
+        let stage = response.rect;
+        // The work surface stays still while the transparency pattern follows the art.
+        for y in (8..stage.height() as i32).step_by(20) {
+            for x in (8..stage.width() as i32).step_by(20) {
+                let dot = stage.min + Vec2::new(x as f32, y as f32);
+                if !canvas.contains(dot) {
+                    painter.circle_filled(dot, 0.75, Color32::from_rgb(47, 55, 66));
+                }
+            }
+        }
+        painter.rect_filled(
+            canvas.expand(3.0).translate(Vec2::new(0., 2.)),
+            2,
+            Color32::from_black_alpha(65),
+        );
+        let checker = (self.zoom * 2.0).clamp(8.0, 20.0);
         if clipped.is_positive() {
-            let nx = (clipped.width() / checker).ceil() as i32;
-            let ny = (clipped.height() / checker).ceil() as i32;
-            for y in 0..=ny {
-                for x in 0..=nx {
-                    let r = Rect::from_min_size(
-                        clipped.min + Vec2::new(x as f32, y as f32) * checker,
-                        Vec2::splat(checker),
-                    )
-                    .intersect(clipped);
-                    painter.rect_filled(
-                        r,
-                        0.0,
-                        if (x + y) % 2 == 0 {
-                            Color32::from_rgb(43, 46, 58)
-                        } else {
-                            Color32::from_rgb(49, 52, 64)
-                        },
-                    );
+            painter.rect_filled(clipped, 0, Color32::from_rgb(54, 60, 70));
+            let first = (clipped.min - origin) / checker;
+            let end = (clipped.max - origin) / checker;
+            for y in first.y.floor() as i32..end.y.ceil() as i32 {
+                for x in first.x.floor() as i32..end.x.ceil() as i32 {
+                    if (x + y) % 2 == 0 {
+                        let r = Rect::from_min_size(
+                            origin + Vec2::new(x as f32, y as f32) * checker,
+                            Vec2::splat(checker),
+                        );
+                        painter.rect_filled(r.intersect(clipped), 0, Color32::from_rgb(61, 68, 79));
+                    }
                 }
             }
         }
@@ -836,10 +879,17 @@ impl Studio {
         }
         if inside && response.hovered() {
             let p = point.unwrap();
+            let size = if self.tool.uses_brush() {
+                self.brush
+            } else {
+                1
+            };
+            let offset = ((size - 1) / 2) as f32;
             let cursor = Rect::from_min_size(
-                origin + Vec2::new(p[0] as f32, p[1] as f32) * self.zoom,
-                Vec2::splat(self.zoom),
-            );
+                origin + Vec2::new(p[0] as f32 - offset, p[1] as f32 - offset) * self.zoom,
+                Vec2::splat(self.zoom * size as f32),
+            )
+            .intersect(canvas);
             painter.rect_stroke(
                 cursor,
                 0.0,
@@ -857,18 +907,6 @@ impl Studio {
                 Color32::GRAY,
             );
         }
-        painter.text(
-            response.rect.left_top() + Vec2::splat(16.0),
-            egui::Align2::LEFT_TOP,
-            format!(
-                "{} x {}    /    {}%",
-                d.width,
-                d.height,
-                (self.zoom * 100.0) as u32
-            ),
-            egui::FontId::monospace(12.0),
-            Color32::from_rgb(130, 137, 155),
-        );
     }
     /// Sample only the displayed pixels, including for large sprites.
     fn thumbnail(&mut self, ctx: &egui::Context, snap: &Snap, index: usize) -> egui::TextureId {
@@ -938,691 +976,7 @@ impl eframe::App for Studio {
         } else {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
-        egui::TopBottomPanel::top("header")
-            .exact_height(55.0)
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new("DUST")
-                            .size(23.0)
-                            .strong()
-                            .color(ACCENT),
-                    );
-                    ui.add_space(18.0);
-                    ui.menu_button("File", |ui| {
-                        if ui.button("New project").clicked() {
-                            self.request(&snap, Pending::New);
-                            ui.close();
-                        }
-                        if ui.button("Open project...").clicked() {
-                            self.request(&snap, Pending::Open);
-                            ui.close();
-                        }
-                        if ui.button("Import PNG...").clicked() {
-                            self.request(&snap, Pending::Import);
-                            ui.close();
-                        }
-                        if ui.button("Save    CmdS / Ctrl+S").clicked() {
-                            self.save(false);
-                            ui.close();
-                        }
-                        if ui.button("Save as...").clicked() {
-                            self.save(true);
-                            ui.close();
-                        }
-                    });
-                    if ui
-                        .add_enabled(snap.can_undo, egui::Button::new("Undo"))
-                        .clicked()
-                    {
-                        self.ui_undo(&mut snap);
-                    }
-                    if ui
-                        .add_enabled(snap.can_redo, egui::Button::new("Redo"))
-                        .clicked()
-                    {
-                        self.ui_redo(&mut snap);
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}{}",
-                            snap.doc.name,
-                            if snap.dirty { " *" } else { "" }
-                        ))
-                        .strong(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("Export", |ui| {
-                            for (label, kind) in [
-                                ("Current frame PNG", "png"),
-                                ("Sprite sheet + JSON", "sheet"),
-                                ("Animated GIF", "gif"),
-                                ("Palette GPL", "palette"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    ui.close();
-                                    self.export(kind, self.frame, &snap.doc);
-                                }
-                            }
-                        });
-                        if ui
-                            .selectable_label(self.show_console, "{ } Commands")
-                            .clicked()
-                        {
-                            self.show_console = !self.show_console;
-                        }
-                        if ui.button("?").clicked() {
-                            self.show_help = !self.show_help;
-                        }
-                    });
-                });
-            });
-        egui::TopBottomPanel::bottom("status")
-            .exact_height(28.0)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        if self.error {
-                            Color32::from_rgb(240, 120, 130)
-                        } else {
-                            ACCENT
-                        },
-                        if self.error { "!" } else { "*" },
-                    );
-                    ui.label(&self.status);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.monospace(format!("rev {}", snap.rev));
-                    });
-                });
-            });
-        egui::TopBottomPanel::bottom("timeline")
-            .resizable(true)
-            .default_height(155.0)
-            .min_height(120.0)
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("ANIMATION").strong().color(ACCENT));
-                    ui.separator();
-                    if ui
-                        .button(if self.playing { "Pause" } else { "Play" })
-                        .clicked()
-                    {
-                        self.playing = !self.playing;
-                        self.last_tick = Instant::now();
-                    }
-                    if ui.button("+ Frame").clicked() {
-                        self.ui_add_frame(&mut snap, None, 100);
-                    }
-                    if ui.button("Duplicate").clicked() {
-                        let (src, dur) = (self.frame, snap.doc.frames[self.frame].duration_ms);
-                        self.ui_add_frame(&mut snap, Some(src), dur);
-                    }
-                    if ui.button("Delete frame").clicked() {
-                        self.ui_delete_frame(&mut snap);
-                    }
-                    // Frame reorder: content moves, positional tag ranges stay put.
-                    if ui.button("< Move").clicked() && self.frame > 0 {
-                        let from = self.frame;
-                        self.apply_one(
-                            snap.rev,
-                            Command::MoveFrame {
-                                frame: from,
-                                to: from - 1,
-                            },
-                        );
-                        if !self.error {
-                            self.frame -= 1;
-                        }
-                    }
-                    if ui.button("Move >").clicked() && self.frame + 1 < snap.doc.frames.len() {
-                        let from = self.frame;
-                        self.apply_one(
-                            snap.rev,
-                            Command::MoveFrame {
-                                frame: from,
-                                to: from + 1,
-                            },
-                        );
-                        if !self.error {
-                            self.frame += 1;
-                        }
-                    }
-                    ui.checkbox(&mut self.onion, "Onion skin");
-                    let mut duration = snap.doc.frames[self.frame].duration_ms;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut duration)
-                                .range(10..=60000)
-                                .suffix(" ms"),
-                        )
-                        .changed()
-                    {
-                        self.apply_one(
-                            snap.rev,
-                            Command::SetDuration {
-                                frame: self.frame,
-                                duration_ms: duration,
-                            },
-                        );
-                    }
-                });
-                ui.add_space(8.0);
-                egui::ScrollArea::horizontal().show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for i in 0..snap.doc.frames.len() {
-                            let (rect, response) =
-                                ui.allocate_exact_size(Vec2::new(70.0, 65.0), Sense::click());
-                            if !ui.is_rect_visible(rect) {
-                                continue;
-                            }
-                            ui.painter().rect_filled(
-                                rect,
-                                5.0,
-                                if i == self.frame {
-                                    Color32::from_rgb(49, 70, 66)
-                                } else {
-                                    Color32::from_rgb(35, 39, 50)
-                                },
-                            );
-                            ui.painter().rect_stroke(
-                                rect,
-                                5.0,
-                                Stroke::new(
-                                    1.0_f32,
-                                    if i == self.frame {
-                                        ACCENT
-                                    } else {
-                                        Color32::from_rgb(56, 60, 73)
-                                    },
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
-                            let d = &snap.doc;
-                            let zoom = (40.0 / d.width.max(d.height) as f32).min(3.0);
-                            let size = Vec2::new(d.width as f32, d.height as f32) * zoom;
-                            let preview = Rect::from_center_size(
-                                rect.center_top() + Vec2::new(0.0, 24.0),
-                                size,
-                            );
-                            let texture = self.thumbnail(ui.ctx(), &snap, i);
-                            ui.painter().image(
-                                texture,
-                                preview,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                            ui.painter().text(
-                                rect.center_bottom() - Vec2::new(0.0, 5.0),
-                                egui::Align2::CENTER_BOTTOM,
-                                format!("{:02}", i + 1),
-                                egui::FontId::monospace(11.0),
-                                Color32::LIGHT_GRAY,
-                            );
-                            if response.clicked() {
-                                self.frame = i;
-                                self.playing = false;
-                            }
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    for t in snap.doc.tags.clone() {
-                        ui.colored_label(
-                            ACCENT,
-                            format!("{}  {}-{}", t.name, t.from + 1, t.to + 1),
-                        );
-                        if ui.small_button("x").clicked() {
-                            let mut tags = snap.doc.tags.clone();
-                            tags.retain(|x| x.name != t.name);
-                            self.apply_one(snap.rev, Command::SetTags { tags });
-                        }
-                    }
-                });
-            });
-        egui::SidePanel::left("tools")
-            .exact_width(154.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("tool-scroll")
-                    .show(ui, |ui| {
-                        ui.add_space(14.0);
-                        ui.label(egui::RichText::new("TOOLBOX").small().color(Color32::GRAY));
-                        ui.add_space(9.0);
-                        for t in [
-                            Tool::Pencil,
-                            Tool::Eraser,
-                            Tool::Fill,
-                            Tool::Line,
-                            Tool::Rect,
-                            Tool::Ellipse,
-                            Tool::Select,
-                            Tool::Pick,
-                        ] {
-                            if ui
-                                .add_sized(
-                                    [132.0, 31.0],
-                                    egui::Button::new(t.label()).selected(t == self.tool),
-                                )
-                                .clicked()
-                            {
-                                self.tool = t;
-                            }
-                        }
-                        ui.add_space(12.0);
-                        ui.separator();
-                        self.brush_row(ui);
-                        ui.checkbox(&mut self.filled, "Filled shapes");
-                        ui.add_space(8.0);
-                        ui.label("Symmetry");
-                        ui.checkbox(&mut self.mirror_x, "Horizontal");
-                        ui.checkbox(&mut self.mirror_y, "Vertical");
-                        ui.separator();
-                        ui.checkbox(&mut self.grid, "Pixel grid");
-                        if ui.button("Fit canvas").clicked() {
-                            self.fit_requested = true;
-                        }
-                        ui.add_space(10.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Scroll to zoom\nMiddle drag to pan\nSpace to play",
-                            )
-                            .small()
-                            .color(Color32::GRAY),
-                        );
-                    })
-            });
-        egui::SidePanel::right("inspector")
-            .exact_width(250.0)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.add_space(12.0);
-                    ui.label(
-                        egui::RichText::new("COLOR & PALETTE")
-                            .small()
-                            .color(Color32::GRAY),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.color_edit_button_srgba_unmultiplied(&mut self.color);
-                        ui.monospace(format!(
-                            "#{:02X}{:02X}{:02X}",
-                            self.color[0], self.color[1], self.color[2]
-                        ));
-                    });
-                    ui.add(egui::Slider::new(&mut self.color[3], 0..=255).text("Alpha"));
-                    ui.add_space(6.0);
-                    let palette = snap.doc.palette.clone();
-                    // 8 columns of 23px swatches + 5px gaps = 219px, inside
-                    // the 250px inspector. The grid's default 40px minimum
-                    // column width clipped the rightmost swatches.
-                    egui::Grid::new("palette")
-                        .min_col_width(23.0)
-                        .spacing([5.0, 5.0])
-                        .show(ui, |ui| {
-                            for (i, c) in palette.iter().enumerate() {
-                                let color = Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-                                let (r, response) =
-                                    ui.allocate_exact_size(Vec2::splat(23.0), Sense::click());
-                                ui.painter().rect_filled(r, 3.0, color);
-                                if Some(i) == self.palette_sel || c == &self.color {
-                                    ui.painter().rect_stroke(
-                                        r.expand(2.0),
-                                        3.0,
-                                        Stroke::new(1.0_f32, ACCENT),
-                                        egui::StrokeKind::Outside,
-                                    );
-                                }
-                                if response.clicked() {
-                                    self.color = *c;
-                                    self.palette_sel = Some(i);
-                                }
-                                if i % 8 == 7 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(palette.len() < 256, egui::Button::new("+ Swatch").small())
-                            .clicked()
-                        {
-                            let mut colors = palette.clone();
-                            colors.push(self.color);
-                            self.apply_one(snap.rev, Command::SetPalette { colors });
-                        }
-                        if ui
-                            .add_enabled(
-                                self.palette_sel.is_some(),
-                                egui::Button::new("Set").small(),
-                            )
-                            .clicked()
-                            && let Some(i) = self.palette_sel
-                        {
-                            let mut colors = palette.clone();
-                            colors[i] = self.color;
-                            self.apply_one(snap.rev, Command::SetPalette { colors });
-                        }
-                        if ui
-                            .add_enabled(
-                                palette.len() > 1 && self.palette_sel.is_some(),
-                                egui::Button::new("Delete").small(),
-                            )
-                            .clicked()
-                            && let Some(i) = self.palette_sel
-                        {
-                            let mut colors = palette.clone();
-                            colors.remove(i);
-                            self.palette_sel = None;
-                            self.apply_one(snap.rev, Command::SetPalette { colors });
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                self.palette_sel.is_some(),
-                                egui::Button::new("Replace in art").small(),
-                            )
-                            .clicked()
-                            && let Some(i) = self.palette_sel
-                        {
-                            let from = palette[i];
-                            self.apply_one(
-                                snap.rev,
-                                Command::ReplaceColor {
-                                    from,
-                                    to: self.color,
-                                },
-                            );
-                        }
-                        if ui.small_button("From canvas").clicked() {
-                            let mut colors: Vec<Color> = vec![];
-                            'scan: for f in &snap.doc.frames {
-                                for cel in &f.cels {
-                                    for p in cel.iter() {
-                                        if !colors.contains(p) {
-                                            colors.push(*p);
-                                            if colors.len() == 256 {
-                                                break 'scan;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            self.apply_one(snap.rev, Command::SetPalette { colors });
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Import GPL...").clicked()
-                            && let Some(p) = rfd::FileDialog::new().pick_file()
-                        {
-                            let r = std::fs::read_to_string(&p)
-                                .map_err(anyhow::Error::from)
-                                .and_then(|t| io::parse_gpl(&t))
-                                .map(|colors| Command::SetPalette { colors });
-                            match r {
-                                Ok(cmd) => self.apply_one(snap.rev, cmd),
-                                Err(e) => self.report(Err(e), ""),
-                            }
-                        }
-                        if ui.small_button("Export GPL").clicked() {
-                            self.export("palette", self.frame, &snap.doc);
-                        }
-                    });
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("LAYERS").small().color(Color32::GRAY));
-                        if ui.small_button("+").clicked() {
-                            let name = format!("Layer {}", snap.doc.layers.len() + 1);
-                            self.ui_add_layer(&mut snap, name);
-                        }
-                    });
-                    let layers = snap.doc.layers.clone();
-                    for (i, l) in layers.iter().enumerate().rev() {
-                        ui.horizontal(|ui| {
-                            let mut visible = l.visible;
-                            if ui.checkbox(&mut visible, "").changed() {
-                                self.apply_one(
-                                    snap.rev,
-                                    Command::SetLayer {
-                                        layer: i,
-                                        name: None,
-                                        visible: Some(visible),
-                                        locked: None,
-                                        opacity: None,
-                                    },
-                                );
-                            }
-                            if ui.selectable_label(self.layer == i, &l.name).clicked() {
-                                self.layer = i;
-                                self.rename_layer = l.name.clone();
-                            }
-                            if l.locked {
-                                ui.label("[locked]");
-                            }
-                        });
-                    }
-                    let l = snap.doc.layers[self.layer].clone();
-                    let mut opacity = l.opacity;
-                    if ui
-                        .add(egui::Slider::new(&mut opacity, 0..=255).text("Opacity"))
-                        .changed()
-                    {
-                        self.apply_one(
-                            snap.rev,
-                            Command::SetLayer {
-                                layer: self.layer,
-                                name: None,
-                                visible: None,
-                                locked: None,
-                                opacity: Some(opacity),
-                            },
-                        );
-                    }
-                    let mut locked = l.locked;
-                    if ui.checkbox(&mut locked, "Lock layer").changed() {
-                        self.apply_one(
-                            snap.rev,
-                            Command::SetLayer {
-                                layer: self.layer,
-                                name: None,
-                                visible: None,
-                                locked: Some(locked),
-                                opacity: None,
-                            },
-                        );
-                    }
-                    self.layer_ops_row(ui, &mut snap);
-                    ui.collapsing("Layer name", |ui| {
-                        ui.text_edit_singleline(&mut self.rename_layer);
-                        if ui.button("Rename").clicked() {
-                            let name = self.rename_layer.clone();
-                            self.apply_one(
-                                snap.rev,
-                                Command::SetLayer {
-                                    layer: self.layer,
-                                    name: Some(name),
-                                    visible: None,
-                                    locked: None,
-                                    opacity: None,
-                                },
-                            );
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new("CLIPBOARD")
-                            .small()
-                            .color(Color32::GRAY),
-                    );
-                    ui.label(match &self.clipboard {
-                        Some(cb) => format!("{} x {} from {}, {}", cb.width, cb.height, cb.x, cb.y),
-                        None => "Empty - select, then Copy".into(),
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.small_button("Copy").clicked() {
-                            self.copy(&snap.doc);
-                        }
-                        if ui.small_button("Cut").clicked() {
-                            self.cut(&snap);
-                        }
-                        if ui.small_button("Paste").clicked() {
-                            self.paste(snap.rev);
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new("TRANSFORM")
-                            .small()
-                            .color(Color32::GRAY),
-                    );
-                    let region = self.region(&snap.doc);
-                    ui.horizontal(|ui| {
-                        for (label, kind) in [
-                            ("Flip H", Transform::FlipX),
-                            ("Flip V", Transform::FlipY),
-                            ("90deg", Transform::Rotate90),
-                        ] {
-                            if ui.button(label).clicked() {
-                                self.apply_one(
-                                    snap.rev,
-                                    Command::Transform {
-                                        frame: self.frame,
-                                        layer: self.layer,
-                                        rect: region,
-                                        kind,
-                                    },
-                                );
-                            }
-                        }
-                    });
-                    if let Some(r) = self.selection {
-                        ui.label(format!(
-                            "Selection {} x {} at {}, {}",
-                            r.width, r.height, r.x, r.y
-                        ));
-                        ui.horizontal(|ui| {
-                            if ui.small_button("<").clicked() {
-                                self.apply_one(
-                                    snap.rev,
-                                    Command::Blit {
-                                        frame: self.frame,
-                                        layer: self.layer,
-                                        rect: r,
-                                        x: r.x - 1,
-                                        y: r.y,
-                                        cut: true,
-                                    },
-                                );
-                                if !self.error {
-                                    self.selection = Some(Region { x: r.x - 1, ..r });
-                                }
-                            }
-                            if ui.small_button(">").clicked() {
-                                self.apply_one(
-                                    snap.rev,
-                                    Command::Blit {
-                                        frame: self.frame,
-                                        layer: self.layer,
-                                        rect: r,
-                                        x: r.x + 1,
-                                        y: r.y,
-                                        cut: true,
-                                    },
-                                );
-                                if !self.error {
-                                    self.selection = Some(Region { x: r.x + 1, ..r });
-                                }
-                            }
-                            if ui.small_button("Deselect").clicked() {
-                                self.selection = None;
-                            }
-                        });
-                    }
-                    ui.collapsing("Canvas size", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(&mut self.new_size[0]).range(1..=4096));
-                            ui.label("x");
-                            ui.add(egui::DragValue::new(&mut self.new_size[1]).range(1..=4096));
-                        });
-                        if ui.button("Resize canvas").clicked() {
-                            self.apply_one(
-                                snap.rev,
-                                Command::Resize {
-                                    width: self.new_size[0],
-                                    height: self.new_size[1],
-                                    scale: false,
-                                },
-                            );
-                        }
-                        if ui.button("Scale nearest-neighbor").clicked() {
-                            self.apply_one(
-                                snap.rev,
-                                Command::Resize {
-                                    width: self.new_size[0],
-                                    height: self.new_size[1],
-                                    scale: true,
-                                },
-                            );
-                        }
-                    });
-                    ui.collapsing("Animation tags", |ui| {
-                        ui.text_edit_singleline(&mut self.tag_name);
-                        ui.horizontal(|ui| {
-                            ui.label("Frames (1-based)");
-                            ui.add(
-                                egui::DragValue::new(&mut self.tag_from)
-                                    .range(1..=snap.doc.frames.len()),
-                            );
-                            ui.add(
-                                egui::DragValue::new(&mut self.tag_to)
-                                    .range(1..=snap.doc.frames.len()),
-                            );
-                        });
-                        if ui.button("Add / update tag").clicked() {
-                            let mut tags = snap.doc.tags.clone();
-                            tags.retain(|t| t.name != self.tag_name);
-                            tags.push(crate::engine::Tag {
-                                name: self.tag_name.clone(),
-                                from: self.tag_from.saturating_sub(1),
-                                to: self.tag_to.saturating_sub(1),
-                            });
-                            self.apply_one(snap.rev, Command::SetTags { tags });
-                        }
-                        ui.label(
-                            "Tags name positional ranges; moving a frame leaves ranges unchanged.",
-                        );
-                    });
-                    ui.collapsing("Export settings", |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut self.export_columns)
-                                .range(1..=1024)
-                                .prefix("Columns "),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut self.export_padding)
-                                .range(0..=64)
-                                .prefix("Padding "),
-                        );
-                        if ui.button("Sprite sheet + JSON").clicked() {
-                            self.export("sheet", self.frame, &snap.doc);
-                        }
-                        if ui.button("Current frame PNG").clicked() {
-                            self.export("png", self.frame, &snap.doc);
-                        }
-                        if ui.button("Animated GIF").clicked() {
-                            self.export("gif", self.frame, &snap.doc);
-                        }
-                    });
-                });
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(24, 27, 36)))
-            .show(ctx, |ui| self.canvas(ui, &snap));
+        self.workspace(ctx, &mut snap);
         if self.show_console {
             egui::Window::new("Agent command console")
                 .default_width(630.0)
@@ -1673,12 +1027,15 @@ impl eframe::App for Studio {
         if self.show_new {
             egui::Modal::new("new-project".into()).show(ctx, |ui| {
                 ui.heading("New project");
+                ui.set_min_width(260.0);
                 ui.label("Project name");
                 ui.text_edit_singleline(&mut self.new_name);
                 ui.horizontal(|ui| {
+                    ui.label("Canvas");
                     ui.add(egui::DragValue::new(&mut self.new_size[0]).range(1..=4096));
-                    ui.label("x");
+                    ui.label("×");
                     ui.add(egui::DragValue::new(&mut self.new_size[1]).range(1..=4096));
+                    ui.label("px");
                 });
                 ui.horizontal(|ui| {
                     if ui.button("Create").clicked() {
@@ -1717,12 +1074,43 @@ impl eframe::App for Studio {
             });
         }
         if self.show_help {
-            egui::Window::new("Welcome to Dust").open(&mut self.show_help).show(ctx, |ui| {
-                ui.heading("A pixel studio with an agent API");
-                ui.label("B pencil - E eraser - G fill - L line - R rectangle - O ellipse\nM selection - I eyedropper - Delete clear - Escape deselect\nCmd/Ctrl+Z undo - Shift+Cmd/Ctrl+Z redo - Cmd/Ctrl+S save - Cmd/Ctrl+X cut\nScroll zoom - Middle drag pan - Space play - Arrows frame");
-                ui.separator();
-                ui.label("Connect an MCP client to: dust --workspace /path studio --mcp\nThe agent and this window share one live document.\nUse the Commands panel to paste and apply JSON batches.");
-            });
+            egui::Window::new("Studio shortcuts")
+                .open(&mut self.show_help)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let cmd = if cfg!(target_os = "macos") {
+                        "Cmd"
+                    } else {
+                        "Ctrl"
+                    };
+                    egui::Grid::new("shortcut-list")
+                        .spacing([24.0, 8.0])
+                        .show(ui, |ui| {
+                            for (task, keys) in [
+                                (
+                                    "Pencil / eraser / fill / picker",
+                                    "B / E / G / I".to_string(),
+                                ),
+                                ("Line / rectangle / ellipse", "L / R / O".into()),
+                                ("Select / deselect", "M / Escape".into()),
+                                ("Copy / cut / paste", format!("{cmd} + C / X / V")),
+                                ("Undo / redo", format!("{cmd} + Z / Shift + Z")),
+                                ("Open / save", format!("{cmd} + O / S")),
+                                ("Zoom / pan", "Scroll / middle drag".into()),
+                                ("Play / change frame", "Space / left or right arrow".into()),
+                            ] {
+                                ui.label(task);
+                                ui.monospace(keys);
+                                ui.end_row();
+                            }
+                        });
+                    ui.separator();
+                    ui.label("Open the Afterglow example from File to try a layered animation.");
+                    ui.collapsing("Connect an agent", |ui| {
+                        ui.monospace("dust --workspace /path studio --mcp");
+                        ui.label("The window and MCP client share one live document.");
+                    });
+                });
         }
         if let Some(p) = action {
             self.perform(p, snap.rev);
@@ -1745,19 +1133,7 @@ pub fn run(shared: Shared) -> eframe::Result {
         "Dust",
         options,
         Box::new(move |cc| {
-            let mut style = (*cc.egui_ctx.style()).clone();
-            style.visuals = egui::Visuals::dark();
-            style.visuals.panel_fill = Color32::from_rgb(30, 33, 43);
-            style.visuals.window_fill = Color32::from_rgb(30, 33, 43);
-            style.visuals.selection.bg_fill = Color32::from_rgb(55, 84, 72);
-            style.visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-            style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(42, 46, 59);
-            style.spacing.item_spacing = Vec2::new(8.0, 7.0);
-            style.spacing.button_padding = Vec2::new(10.0, 6.0);
-            cc.egui_ctx.set_style(style);
-            // Pin dark explicitly: following the OS theme turned panels
-            // light on some systems despite the dark spec.
-            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            style::install(&cc.egui_ctx);
             Ok(Box::new(Studio::new(shared)))
         }),
     )
@@ -1908,7 +1284,7 @@ mod tests {
             )
             .unwrap();
         assert!(studio.snapshot().dirty);
-        studio.request(&studio.snapshot(), Pending::Close);
+        studio.request(&mut studio.snapshot(), Pending::Close);
         assert!(!studio.allow_close);
         assert!(matches!(studio.pending, Some(Pending::Close)));
         // Cancel branch: pending cleared, still not allowed to close.
@@ -1923,7 +1299,7 @@ mod tests {
         let clean_path = dir.path().join("clean.dust");
         studio.shared.lock().unwrap().save(&clean_path).unwrap();
         assert!(!studio.snapshot().dirty);
-        studio.request(&studio.snapshot(), Pending::Close);
+        studio.request(&mut studio.snapshot(), Pending::Close);
         assert!(studio.allow_close);
         assert!(studio.pending.is_none());
     }
@@ -2550,7 +1926,7 @@ mod input_tests {
         let (mut studio, _dir) = super::tests::harness(2048, 128);
         let ctx = egui::Context::default();
         let snap = studio.snapshot();
-        studio.fit_requested = true;
+        studio.fit_view = true;
         layout_canvas(&mut studio, &ctx, screen(960.0, 650.0), &snap);
         assert!(studio.zoom < 1.0 && studio.last_canvas_rect.width() <= 960.0);
         studio.thumbnail(&ctx, &snap, 0);
@@ -2558,9 +1934,57 @@ mod input_tests {
     }
 
     #[test]
+    fn fitted_workspace_tracks_resize_until_artist_zooms() {
+        let (mut studio, _dir) = super::tests::harness(96, 64);
+        let ctx = egui::Context::default();
+        style::install(&ctx);
+        for (w, h) in [(1440., 900.), (960., 650.)] {
+            let window = screen(w, h);
+            let mut snap = studio.snapshot();
+            let _ = ctx.run(frame(window, egui::Modifiers::NONE, vec![]), |ctx| {
+                studio.workspace(ctx, &mut snap)
+            });
+            assert!(studio.last_canvas_rect.top() >= 95.);
+            assert!(studio.last_canvas_rect.left() >= 74.);
+            assert!(studio.last_canvas_rect.right() <= w - 256.);
+            assert!(studio.last_canvas_rect.bottom() <= h - 150.);
+        }
+        studio.step_zoom(2.);
+        let manual = studio.zoom;
+        let snap = studio.snapshot();
+        layout_canvas(&mut studio, &ctx, screen(1440., 900.), &snap);
+        assert_eq!(studio.zoom, manual);
+    }
+
+    #[test]
+    fn built_in_example_protects_edits_and_opens_as_an_unsaved_copy() {
+        let (mut studio, _dir) = super::tests::harness(8, 8);
+        paint_pixel(&mut studio, 0, 0, [255; 4]);
+        studio.request(&mut studio.snapshot(), Pending::Example);
+        assert!(matches!(studio.pending.take(), Some(Pending::Example)));
+        assert_eq!(studio.snapshot().doc.width, 8);
+        let mut snap = studio.snapshot();
+        studio.ui_undo(&mut snap);
+        studio.request(&mut snap, Pending::Example);
+        // The inspector and timeline draw with this same frame's snapshot
+        // immediately after the File menu switches the active layer.
+        assert!(!snap.dirty);
+        assert!(studio.shared.lock().unwrap().path.is_none());
+        assert_eq!(
+            (snap.doc.width, snap.doc.height, snap.doc.frames.len()),
+            (96, 64, 6)
+        );
+        assert_eq!(snap.doc.layers[studio.layer].name, "Lighthouse");
+        assert_ne!(
+            snap.doc.composite(0).unwrap(),
+            snap.doc.composite(1).unwrap()
+        );
+        paint_pixel(&mut studio, 0, 0, [255; 4]);
+        assert!(studio.snapshot().dirty);
+    }
+
+    #[test]
     fn layer_ops_row_fits_narrow_inspector() {
-        // At the declared 960px minimum the Up/Down/Merge/Delete row must
-        // wrap inside the 250px inspector instead of clipping Delete.
         let (mut studio, _dir) = super::tests::harness(8, 8);
         let mut snap = studio.snapshot();
         studio.ui_add_layer(&mut snap, "L2".to_string());

@@ -112,7 +112,7 @@ impl Studio {
                 Action::Copy => self.copy(&snap.doc),
                 Action::Cut => self.cut(snap),
                 Action::Paste => self.paste(snap.rev),
-                Action::Tool(tool) => self.tool = tool,
+                Action::Tool(tool) => self.select_tool(tool),
                 Action::Play => {
                     self.playing = !self.playing;
                     self.last_tick = std::time::Instant::now();

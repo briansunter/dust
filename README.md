@@ -2,9 +2,13 @@
 
 Dust is a native pixel-art editor for drawing layered sprites and animating them frame by frame. The studio, JSONL command line, and local MCP server share one editing engine. A human can paint a frame while an agent inspects the same pixels or prepares the next edit.
 
+![Dust studio editing the Afterglow lighthouse, with the palette, layers, and six-frame timeline visible.](docs/studio.png)
+
 ## Try the studio
 
-From the repository root, create a four-frame lantern and open it in the editor.
+Choose **File → Open example · Afterglow** in the studio to explore a six-frame lighthouse animation. Toggle its layers, scrub the tide, or paint a variation and save your own copy.
+
+To create a four-frame lantern project on disk and open it from the repository root, run the following commands.
 
 ```sh
 mkdir -p art
@@ -18,15 +22,15 @@ Run `cargo run --locked -- studio` to start with a blank 32 × 32 canvas. On mac
 
 | Task | Controls |
 | --- | --- |
-| Paint or erase | **B** pencil, **E** eraser, **G** fill, **I** eyedropper. Set brush size, symmetry, and color in the side panels. |
+| Paint or erase | **B** pencil, **E** eraser, **G** fill, **I** eyedropper. Set size and mirror direction above the canvas. Choose the foreground color in **Paint**. |
 | Draw a shape | **L** line, **R** rectangle, **O** ellipse. Toggle **Filled shapes** for rectangles and ellipses. |
 | Select and transform | Drag with **M**, then copy, cut, paste, flip, or rotate. A quarter turn requires a square selection. **Escape** deselects. |
-| Navigate the canvas | Scroll to zoom around the pointer, middle-drag to pan, or choose **Fit canvas**. |
+| Navigate the canvas | Scroll to zoom around the pointer, middle-drag to pan, or choose **Fit** to keep the whole sprite visible as the window resizes. |
 | Animate | Add or duplicate a frame, edit its duration, and select its thumbnail. Arrow keys change frames. **Space** toggles playback. **Onion skin** shows the previous frame through transparent pixels. |
 | Edit layers and colors | Use the inspector to reorder, merge, lock, hide, or change layer opacity. Pick a swatch to edit or replace it. Import and export GIMP palettes with the GPL controls. |
-| Save and export | Use **File** for projects and PNG import. **Export** offers frame PNG, sheet PNG with JSON metadata, animated GIF, and GPL palette. Sheet columns and padding live under **Export settings**. |
+| Save and export | Use **File** for projects and PNG import. **Export** offers frame PNG, sheet PNG with JSON metadata, animated GIF, and GPL palette. Choose **Export → Export settings** to adjust sheet columns and padding. |
 
-Use Cmd on macOS or Ctrl on Windows and Linux for **Z** undo, **Shift+Z** redo, **C/X/V** clipboard, **O** open, **S** save, and **Shift+S** save as. Clipboard pixels retain transparency and can be pasted onto a different frame or layer. The project name shows an asterisk while the document has unsaved changes.
+Use Cmd on macOS or Ctrl on Windows and Linux for **Z** undo, **Shift+Z** redo, **C/X/V** clipboard, **O** open, **S** save, and **Shift+S** save as. Clipboard pixels retain transparency and can be pasted onto a different frame or layer. The header shows **Edited** beside the project name while changes are unsaved.
 
 ## Script a sprite
 
