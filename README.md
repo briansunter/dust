@@ -1,24 +1,27 @@
 # Dust
 
-Dust is a native pixel-art editor for drawing layered sprites and animating them frame by frame. The studio, JSONL command line, and local MCP server share one editing engine. A human can paint a frame while an agent inspects the same pixels or prepares the next edit.
+Dust is a native pixel-art editor for drawing layered sprites, animating them frame by frame, and exporting them for a game. Its built-in MCP server lets an agent work alongside you on the canvas. You can also script the same edits from a terminal.
 
-![Dust studio editing the Afterglow lighthouse, with the palette, layers, and six-frame timeline visible.](docs/studio.png)
+**[Download Dust 0.1.0 for Mac · Apple Silicon](https://github.com/briansunter/dust/releases/download/v0.1.0/Dust-0.1.0-macOS-arm64.zip)** · [Release notes and checksum](https://github.com/briansunter/dust/releases/tag/v0.1.0)
 
-## Try the studio
+![Afterglow open in Dust, with the lighthouse on the canvas, four editable layers on the right, and six frames in the timeline.](docs/studio.png)
 
-Choose **File → Open example · Afterglow** in the studio to explore a six-frame lighthouse animation. Toggle its layers, scrub the tide, or paint a variation and save your own copy.
+## Open your first sprite
 
-To create a four-frame lantern project on disk and open it from the repository root, run the following commands.
+1. On an Apple Silicon Mac running macOS 13 or later, unzip the download, move **Dust.app** to Applications, and open it. The release is ad-hoc signed and unnotarized.
+2. Choose **File → Open example · Afterglow**. Click the eye next to **Lighthouse** to see how the scene is layered. Press **Space** to play the tide animation.
+3. Pick a layer and a swatch, press **B**, and draw. Use **File → Save as** to keep an editable `.dust` project. Use **Export** for a frame PNG, an animated GIF, or a sprite sheet with JSON frame rectangles and timings.
 
-```sh
-mkdir -p art
-cargo run --locked -- --workspace art demo
-cargo run --locked -- --workspace art studio art/lantern.dust
-```
+For a blank 32 × 32 canvas, launch Dust without opening a project. To run the studio from a source checkout on macOS, Linux, or Windows, use `cargo run --locked --release -- studio`.
 
-Run `cargo run --locked -- studio` to start with a blank 32 × 32 canvas. On macOS, `sh scripts/package-macos-app.sh` builds an ad-hoc signed bundle when signing is available. Open it with `open dist/Dust.app`. The packaging script accepts a fresh output path when a previous bundle already exists.
+## Edit a frame
 
-### Drawing and animation
+Press **M** and drag over the pixels you want to copy. In the lantern below, the selection is 15 × 22 pixels on the second frame. Copy it, switch frames or layers, and paste with transparency intact.
+
+![A rectangular selection surrounds the lantern on frame two. The inspector shows the copied region and the flip, rotate, and nudge controls.](docs/screenshots/lantern-selection.png)
+
+<details>
+<summary>Drawing tools and keyboard shortcuts</summary>
 
 | Task | Controls |
 | --- | --- |
@@ -32,16 +35,26 @@ Run `cargo run --locked -- studio` to start with a blank 32 × 32 canvas. On mac
 
 Use Cmd on macOS or Ctrl on Windows and Linux for **Z** undo, **Shift+Z** redo, **C/X/V** clipboard, **O** open, **S** save, and **Shift+S** save as. Clipboard pixels retain transparency and can be pasted onto a different frame or layer. The header shows **Edited** beside the project name while changes are unsaved.
 
-## Script a sprite
+</details>
 
-The headless build works without a display. From a fresh process, run the included walk cycle to compose an eight-frame animation, extend it to sixteen frames, and export the project, sheet, GIF, and PNG.
+## Edit with commands
+
+Open **Commands** to apply a JSON array of edits as one undo step. Here, a single `replace_color` command changed the lantern’s golden glow to green across the animation. You can get this four-frame sprite by running `dust --workspace art demo` in a terminal after creating the `art` directory.
+
+![The Dust command console shows the RGBA values used to replace gold with green. The updated lantern and frame thumbnails are visible beside it.](docs/screenshots/lantern-command.png)
+
+### Run a project from the terminal
+
+The Mac download includes the CLI at `/Applications/Dust.app/Contents/MacOS/dust`. From a source checkout, the following example runs with Cargo and needs no display.
 
 ```sh
 mkdir -p art
 cargo run --locked --no-default-features -- --workspace art run < examples/walk-cycle.jsonl
 ```
 
-Each request and reply occupies one line. Read `ok` in each reply to detect an error. The process keeps its current document between requests. For example, this batch paints a pixel in a fresh session and reads it back.
+The script creates a sixteen-frame project and writes `hero.dust`, `hero-sheet.png`, `hero-sheet.json`, `hero.gif`, and `hero.png` into `art/`. Open the project in Dust to edit the result.
+
+In JSONL mode, send one request per line and check `ok` in each reply. This example paints one pixel, then reads it back in a fresh session.
 
 ```jsonl
 {"tool":"document_new","arguments":{"name":"Spark","width":8,"height":8}}
@@ -49,28 +62,31 @@ Each request and reply occupies one line. Read `ok` in each reply to detect an e
 {"tool":"pixels","arguments":{"frame":0,"rect":{"x":3,"y":4,"width":1,"height":1}}}
 ```
 
-Coordinates start at the top left. Frame and layer indices start at zero. Colors use `[r,g,b,a]`. Read `document_info` for the current revision before submitting a batch. A stale revision or invalid command rejects the entire batch. Each successful batch creates one undo step.
+Coordinates start at the top left. Frame and layer indices start at zero. Colors use `[r,g,b,a]`. Read the current revision with `document_info` before submitting edits. A stale revision or an invalid command rejects the whole batch.
 
-Use `asset_compose` to construct a whole animation and `asset_patch` to update one. Both support a dry run and a contact-sheet preview. Use `dust schema` for the tool catalog, `dust schema command` for edit commands, and `dust schema asset` for compose and patch schemas. The agent guide covers selectors, indexed and symbol rows, layer filters, and export options. [Agent workflow](docs/AGENT-WORKFLOW.md)
+### Connect an MCP client
 
-## Connect an MCP client
-
-Build the executable with `cargo build --release --locked`, then configure your client with the executable path and an existing artwork directory.
+Set `command` to your Dust executable and `--workspace` to an existing artwork directory. This configuration uses the Mac download and opens a studio window on the same document the client edits.
 
 ```json
 {
   "mcpServers": {
     "dust": {
-      "command": "/absolute/path/to/dust",
+      "command": "/Applications/Dust.app/Contents/MacOS/dust",
       "args": ["--workspace", "/absolute/path/to/art", "studio", "--mcp"]
     }
   }
 }
 ```
 
-This opens a studio window that shares its document with the client. For a display-free session, replace `"studio", "--mcp"` with `"mcp"`. Each process owns its document and undo history. Use a project file to exchange artwork between processes.
+For a headless session, replace `"studio", "--mcp"` with `"mcp"`. Each process owns its document and undo history. Use a project file to exchange work between processes.
 
-## Files and limits
+Use `dust schema` for the tool catalog, `dust schema command` for individual edits, and `dust schema asset` for whole-animation commands. The agent guide covers dry runs, contact-sheet previews, palette indices, layer filters, and frame selectors. [Agent workflow guide](docs/AGENT-WORKFLOW.md)
+
+## Project files and limits
+
+<details>
+<summary>File formats, overwrite behavior, and document limits</summary>
 
 - A `.dust` project retains layers, frames, durations, tags, palette, and exact RGBA pixels. Saving an open file checks for changes made by another writer. Use **Save as** to keep both versions after a conflict.
 - A sheet export writes a PNG and same-stem JSON containing frame rectangles, durations, and positional tag ranges. Moving frames preserves tag positions. Deleting a frame shifts or clips the affected tags.
@@ -79,7 +95,11 @@ This opens a studio window that shares its document with the client. For a displ
 - Agent paths resolve inside the specified workspace. Absolute paths, parent traversal, and symlinks resolving outside it are rejected. This is path validation in a shared filesystem. Use OS isolation when other processes can change directories during an operation. Native file dialogs use the artist’s selected path.
 - A document supports up to 4,096 pixels per side, 128 layers, 1,024 frames, and 16,777,216 total cel pixels. One edit accepts up to 4,096 commands. Regional reads return up to 65,536 pixels. Undo and redo share a 64 MiB history budget with room for at least the most recent inverse operation.
 
+</details>
+
 ## Development
+
+Use Rust 1.88 or later. To build a local macOS bundle, run `sh scripts/package-macos-app.sh`. The default output is `dist/Dust.app`. Pass a fresh output path if a bundle already exists.
 
 ```sh
 cargo fmt --all -- --check
